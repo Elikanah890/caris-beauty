@@ -2,11 +2,13 @@ import { Router } from 'express';
 import { z } from 'zod';
 import { db } from '../db';
 import type { Request, Response } from 'express';
-import { asyncHandler, badRequest, notFound } from '../lib/errors';
+import { asyncHandler, badRequest, conflict, notFound } from '../lib/errors';
 import { camelize } from '../lib/case';
 import { normalizedPhone } from '../lib/ids';
-import { authRequired, requireOwner } from '../middleware/auth';
+import { authRequired, requireOwner, requirePermission } from '../middleware/auth';
 import { validateBody } from '../middleware/validate';
+import { writeAudit } from '../lib/audit';
+import { TENDERS } from '../services/sales';
 
 export const customersRouter = Router();
 
@@ -113,6 +115,187 @@ customersRouter.delete(
       .returning('id')) as Record<string, unknown>[];
     if (!rows[0]) throw notFound('Customer not found');
     res.status(204).end();
+  })
+);
+
+const debtCorrectionSchema = z
+  .object({
+    action: z.enum(['change_tender', 'void']),
+    tender: z.enum(TENDERS).optional(),
+    reference: z.string().max(120).nullable().optional(),
+    reason: z.string().min(3, 'Enter a reason for this correction').max(300)
+  })
+  .superRefine((value, ctx) => {
+    if (value.action !== 'change_tender') return;
+    if (!value.tender) {
+      ctx.addIssue({
+        code: z.ZodIssueCode.custom,
+        path: ['tender'],
+        message: 'Choose the correct payment method'
+      });
+    } else if (value.tender === 'credit') {
+      ctx.addIssue({
+        code: z.ZodIssueCode.custom,
+        path: ['tender'],
+        message: 'Choose a non-credit payment method'
+      });
+    }
+  });
+
+customersRouter.get(
+  '/:id/debts',
+  authRequired,
+  requirePermission('debts.manage'),
+  asyncHandler(async (req: Request, res: Response) => {
+    const customer = (await db('customers')
+      .where({ id: req.params.id })
+      .whereNull('deleted_at')
+      .first()) as Record<string, unknown> | undefined;
+    if (!customer) throw notFound('Customer not found');
+
+    const payments = (await db('payments as p')
+      .join('sales as s', 's.id', 'p.sale_id')
+      .where('s.customer_id', req.params.id)
+      .where('s.status', 'completed')
+      .select(
+        'p.id',
+        'p.sale_id',
+        'p.amount',
+        'p.tender',
+        'p.reference',
+        'p.is_reversed',
+        'p.created_at',
+        'p.updated_at',
+        's.receipt_no',
+        's.sold_at'
+      )
+      .orderBy('s.sold_at', 'desc')) as Record<string, unknown>[];
+
+    const corrections = (await db('debt_corrections as dc')
+      .leftJoin('users as u', 'u.id', 'dc.user_id')
+      .where('dc.customer_id', req.params.id)
+      .select('dc.*', 'u.name as user_name')
+      .orderBy('dc.created_at', 'desc')) as Record<string, unknown>[];
+
+    const correctedIds = new Set(corrections.map((row) => row.payment_id as string));
+    const entries = payments.filter(
+      (payment) => payment.tender === 'credit' || correctedIds.has(payment.id as string)
+    );
+    const outstanding = entries
+      .filter((payment) => payment.tender === 'credit' && !payment.is_reversed)
+      .reduce((sum, payment) => sum + Number(payment.amount), 0);
+
+    res.json({
+      customer: camelize(customer),
+      outstanding,
+      entries: entries.map((entry) => camelize(entry)),
+      corrections: corrections.map((entry) => camelize(entry))
+    });
+  })
+);
+
+customersRouter.post(
+  '/:id/debts/:paymentId/correct',
+  authRequired,
+  requirePermission('debts.manage'),
+  validateBody(debtCorrectionSchema),
+  asyncHandler(async (req: Request, res: Response) => {
+    const user = req.auth!.user;
+    const body = req.body as z.infer<typeof debtCorrectionSchema>;
+
+    const result = await db.transaction(async (trx) => {
+      const payment = (await trx('payments')
+        .where({ id: req.params.paymentId as string })
+        .forUpdate()
+        .first()) as
+        | {
+            id: string;
+            sale_id: string;
+            tender: string;
+            amount: number;
+            reference: string | null;
+            is_reversed: boolean;
+          }
+        | undefined;
+      if (!payment) throw notFound('Credit payment not found');
+
+      const sale = (await trx('sales')
+        .where({ id: payment.sale_id })
+        .first()) as
+        | { id: string; customer_id: string | null; status: string; receipt_no: string }
+        | undefined;
+      if (!sale || sale.customer_id !== req.params.id) {
+        throw notFound('Credit payment not found for this customer');
+      }
+      if (sale.status !== 'completed') {
+        throw conflict('SALE_NOT_ACTIVE', 'Only completed sales can have debts corrected');
+      }
+      if (payment.tender !== 'credit') {
+        throw conflict('NOT_A_CREDIT_PAYMENT', 'This payment is not a credit record');
+      }
+      if (payment.is_reversed) {
+        throw conflict('ALREADY_REVERSED', 'This debt has already been cancelled');
+      }
+
+      const patch: Record<string, unknown> = { updated_at: trx.fn.now() };
+      if (body.action === 'change_tender') {
+        patch.tender = body.tender;
+        if (body.reference !== undefined) patch.reference = body.reference;
+      } else {
+        patch.is_reversed = true;
+      }
+      const updatedRows = (await trx('payments')
+        .where({ id: payment.id })
+        .update(patch)
+        .returning('*')) as Record<string, unknown>[];
+
+      const correctionRows = (await trx('debt_corrections')
+        .insert({
+          customer_id: req.params.id,
+          sale_id: sale.id,
+          payment_id: payment.id,
+          action: body.action,
+          old_tender: payment.tender,
+          new_tender: body.action === 'change_tender' ? body.tender : null,
+          amount: payment.amount,
+          reason: body.reason,
+          user_id: user.id
+        })
+        .returning('*')) as Record<string, unknown>[];
+
+      await writeAudit(trx, {
+        userId: user.id,
+        action: body.action === 'void' ? 'debt.voided' : 'debt.corrected',
+        entity: 'customers',
+        entityId: req.params.id,
+        details: {
+          paymentId: payment.id,
+          saleId: sale.id,
+          receiptNo: sale.receipt_no,
+          amount: payment.amount,
+          oldTender: payment.tender,
+          newTender: body.action === 'change_tender' ? body.tender : null,
+          reason: body.reason
+        }
+      });
+
+      const outstandingRow = (await trx('payments as p')
+        .join('sales as s', 's.id', 'p.sale_id')
+        .where('s.customer_id', req.params.id)
+        .where('s.status', 'completed')
+        .where('p.tender', 'credit')
+        .where('p.is_reversed', false)
+        .sum({ amount: 'p.amount' })
+        .first()) as { amount: string | null } | undefined;
+
+      return {
+        payment: camelize(updatedRows[0]),
+        correction: camelize(correctionRows[0]),
+        outstanding: Number(outstandingRow?.amount ?? 0)
+      };
+    });
+
+    res.json(result);
   })
 );
 

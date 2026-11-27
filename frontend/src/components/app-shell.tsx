@@ -54,16 +54,17 @@ const NAV: NavItem[] = [
   { href: '/stock', label: t.nav.stock, shortLabel: 'Stock', icon: Boxes, permission: 'stock.view' },
   { href: '/reports', label: t.nav.reports, shortLabel: 'Reports', icon: BarChart3, permission: 'reports.view' },
   { href: '/sales', label: t.nav.sales, shortLabel: 'Sales', icon: ReceiptText, anyOf: ['reports.view', 'sales.void'] },
+  { href: '/assistant', label: t.nav.assistant, shortLabel: 'Assistant', icon: Sparkles, permission: 'reports.view' },
   { href: '/more/staff', label: t.more.team, shortLabel: 'Workers', icon: Users, ownerOnly: true },
   { href: '/more/expenses', label: t.more.expenses, shortLabel: 'Costs', icon: Wallet, permission: 'expenses.record' },
   { href: '/more/purchases', label: t.more.purchases, shortLabel: 'Purchases', icon: ShoppingBag, permission: 'stock.receive' },
-  { href: '/more/customers', label: t.more.customers, shortLabel: 'Debts', icon: UserRound, ownerOnly: true },
+  { href: '/more/customers', label: t.more.customers, shortLabel: 'Debts', icon: UserRound, anyOf: ['debts.manage'] },
   { href: '/more/settings', label: t.more.settings, shortLabel: 'Settings', icon: Store, ownerOnly: true },
   { href: '/more/audit', label: t.more.audit, shortLabel: 'Activity', icon: ClipboardList, ownerOnly: true },
   { href: '/more/profile', label: t.more.profile, shortLabel: 'Profile', icon: UserRound }
 ];
 
-const SHOP_HREFS = ['/dashboard', '/pos', '/stock', '/reports', '/sales'];
+const SHOP_HREFS = ['/dashboard', '/pos', '/stock', '/reports', '/sales', '/assistant'];
 const MOBILE_HREFS = ['/dashboard', '/pos', '/stock', '/reports', '/sales'];
 
 function initials(name: string): string {

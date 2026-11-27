@@ -23,6 +23,7 @@ import { syncRouter } from './routes/sync';
 import { customersRouter, suppliersRouter } from './routes/customers';
 import { businessRouter } from './routes/business';
 import { publicRouter } from './routes/public';
+import { assistantRouter } from './routes/assistant';
 
 export function createApp() {
   const app = express();
@@ -133,6 +134,7 @@ export function createApp() {
   api.use('/suppliers', suppliersRouter);
   api.use('/business', businessRouter);
   api.use('/public', publicRouter);
+  api.use('/assistant', assistantRouter);
 
   app.use('/api/v1', api);
   app.use(notFoundHandler);

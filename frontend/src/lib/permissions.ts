@@ -27,7 +27,9 @@ export function defaultEmployeePermissions(): Permissions {
     'sales.discount': false,
     'sales.void': false,
     'expenses.record': false,
-    'reports.view': false
+    'reports.view': false,
+    'prices.edit': false,
+    'debts.manage': false
   };
 }
 
@@ -42,5 +44,7 @@ export const PERMISSION_LABELS: Record<
   'sales.discount': { label: 'Give discounts', hint: 'Reduce a sale total' },
   'sales.void': { label: 'Void sales', hint: 'Reverse completed sales' },
   'expenses.record': { label: 'Record expenses', hint: 'Track money going out' },
-  'reports.view': { label: 'View reports', hint: 'Revenue, profit and insights' }
+  'reports.view': { label: 'View reports', hint: 'Revenue, profit and insights' },
+  'prices.edit': { label: 'Edit prices', hint: 'Correct selling and purchase prices' },
+  'debts.manage': { label: 'Manage debts', hint: 'Correct or cancel customer credit' }
 };

@@ -9,7 +9,9 @@ export const PERMISSION_FLAGS = [
   'sales.discount',
   'sales.void',
   'expenses.record',
-  'reports.view'
+  'reports.view',
+  'prices.edit',
+  'debts.manage'
 ] as const;
 
 export type PermissionFlag = (typeof PERMISSION_FLAGS)[number];
@@ -318,4 +320,59 @@ export interface Insight {
   severity: 'info' | 'warn' | 'danger';
   message: string;
   cta?: string;
+}
+
+export interface PriceHistoryEntry {
+  id: string;
+  productId: string | null;
+  productName: string;
+  priceType: 'selling' | 'purchase' | 'selling_unit';
+  productUnitId?: string | null;
+  unitSymbol?: string | null;
+  oldPrice: number | null;
+  newPrice: number | null;
+  reason?: string | null;
+  userName?: string | null;
+  createdAt: string;
+}
+
+export interface DebtEntry {
+  id: string;
+  saleId: string;
+  amount: number;
+  tender: Tender;
+  reference?: string | null;
+  isReversed: boolean;
+  createdAt?: string;
+  updatedAt?: string;
+  receiptNo: string;
+  soldAt: string;
+}
+
+export interface DebtCorrection {
+  id: string;
+  customerId: string;
+  saleId: string;
+  paymentId: string;
+  action: 'change_tender' | 'void';
+  oldTender: Tender;
+  newTender?: Tender | null;
+  amount: number;
+  reason: string;
+  userName?: string | null;
+  createdAt: string;
+}
+
+export interface DebtsResponse {
+  customer: Customer;
+  outstanding: number;
+  entries: DebtEntry[];
+  corrections: DebtCorrection[];
+}
+
+export interface AssistantAnswer {
+  intent: string;
+  answer: string;
+  suggestions: string[];
+  data?: Record<string, unknown>;
 }

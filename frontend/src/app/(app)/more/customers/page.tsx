@@ -4,7 +4,7 @@ import { useMemo, useState } from 'react';
 import { useForm } from 'react-hook-form';
 import { zodResolver } from '@hookform/resolvers/zod';
 import { z } from 'zod';
-import { Loader2, Phone, Plus, Search, UserRound, Wallet, WifiOff } from 'lucide-react';
+import { ChevronRight, Loader2, Phone, Plus, Search, UserRound, Wallet, WifiOff } from 'lucide-react';
 import { PageHeader, EmptyState } from '@/components/ui/misc';
 import { Button } from '@/components/ui/button';
 import { Input, Label } from '@/components/ui/input';
@@ -13,7 +13,10 @@ import { Card, CardContent } from '@/components/ui/card';
 import { Dialog } from '@/components/ui/dialog';
 import { PermissionGate } from '@/components/permission-gate';
 import { toast } from '@/components/ui/toast';
+import { CustomerProfileDialog } from '@/components/customers/customer-profile-dialog';
 import { useCustomers, useSnapshot } from '@/lib/hooks';
+import { useAuthStore } from '@/store/auth-store';
+import { can } from '@/lib/permissions';
 import { db } from '@/lib/db';
 import { apiRequest } from '@/lib/api';
 import { formatTZS } from '@/lib/format';
@@ -42,7 +45,12 @@ type FormValues = z.infer<typeof schema>;
 function CustomersContent() {
   const customers = useCustomers();
   const snapshot = useSnapshot();
+  const user = useAuthStore((state) => state.user);
+  const business = useAuthStore((state) => state.business);
   const [open, setOpen] = useState(false);
+  const [profileCustomer, setProfileCustomer] = useState<Customer | null>(null);
+  const isOwner = user?.role === 'owner';
+  const canManageDebts = can(user, 'debts.manage');
   const [search, setSearch] = useState('');
   const online = typeof navigator === 'undefined' ? true : navigator.onLine;
 
@@ -111,9 +119,11 @@ function CustomersContent() {
         title={t.customers.title}
         subtitle={t.customers.subtitle}
         actions={
-          <Button onClick={() => setOpen(true)}>
-            <Plus size={15} /> {t.customers.add}
-          </Button>
+          isOwner ? (
+            <Button onClick={() => setOpen(true)}>
+              <Plus size={15} /> {t.customers.add}
+            </Button>
+          ) : undefined
         }
       />
 
@@ -184,7 +194,7 @@ function CustomersContent() {
             title={search ? 'No customers match' : t.customers.empty}
             description={search ? 'Try another name or phone.' : 'Add regulars to sell on credit and track madeni.'}
             icon={<UserRound size={22} />}
-            action={!search ? <Button onClick={() => setOpen(true)}>Add customer</Button> : undefined}
+            action={!search && isOwner ? <Button onClick={() => setOpen(true)}>Add customer</Button> : undefined}
           />
         ) : (
           <div className="grid gap-2 p-3 sm:grid-cols-2 lg:grid-cols-3">
@@ -216,7 +226,14 @@ function CustomersContent() {
                         {customer.creditLimit ? formatTZS(customer.creditLimit) : 'None'}
                       </span>
                     </span>
-                    <span>{customer.notes ?? ''}</span>
+                    <Button
+                      variant="ghost"
+                      size="sm"
+                      className="h-7 px-2 text-[10px]"
+                      onClick={() => setProfileCustomer(customer)}
+                    >
+                      Manage <ChevronRight size={12} />
+                    </Button>
                   </div>
                 </div>
               );
@@ -274,13 +291,25 @@ function CustomersContent() {
           </div>
         </form>
       </Dialog>
+
+      {profileCustomer && (
+        <CustomerProfileDialog
+          customer={profileCustomer}
+          businessName={business?.name ?? 'our shop'}
+          outstanding={owedByCustomer.get(profileCustomer.id) ?? 0}
+          canEditCustomer={isOwner}
+          canManageDebts={canManageDebts}
+          onClose={() => setProfileCustomer(null)}
+          onCustomerUpdated={(updated) => setProfileCustomer(updated)}
+        />
+      )}
     </div>
   );
 }
 
 export default function CustomersPage() {
   return (
-    <PermissionGate ownerOnly>
+    <PermissionGate anyOf={['debts.manage']}>
       <CustomersContent />
     </PermissionGate>
   );

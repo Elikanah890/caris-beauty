@@ -8,6 +8,7 @@ import { authRequired, requireOwner, requirePermission, requireAnyPermission } f
 import { validateBody, validateQuery } from '../middleware/validate';
 import { getProduct, getStock } from '../services/stock';
 import { createPurchase } from '../services/purchases';
+import { listProductPriceHistory, recordPriceHistory } from '../services/pricing';
 import type { Request, Response } from 'express';
 
 export const productsRouter = Router();
@@ -33,7 +34,31 @@ const productSchema = z.object({
   units: z.array(unitConversionSchema).optional()
 });
 
-const updateSchema = productSchema.partial();
+const updateSchema = productSchema.partial().extend({
+  reason: z.string().max(300).optional()
+});
+
+const priceUpdateSchema = z
+  .object({
+    pricePerBase: z.coerce.number().int().min(0).optional(),
+    costPerBase: z.coerce.number().int().min(0).optional(),
+    unitPrices: z
+      .array(
+        z.object({
+          unitId: z.string().uuid(),
+          priceOverride: z.coerce.number().int().min(0).nullable()
+        })
+      )
+      .optional(),
+    reason: z.string().max(300).optional()
+  })
+  .refine(
+    (value) =>
+      value.pricePerBase !== undefined ||
+      value.costPerBase !== undefined ||
+      (value.unitPrices?.length ?? 0) > 0,
+    'Enter at least one price to update'
+  );
 
 const withStockSchema = z.object({
   product: productSchema.omit({ costPerBase: true }),
@@ -91,6 +116,18 @@ async function hydrate(products: Record<string, unknown>[]) {
     product.units = [base, ...list];
     return product;
   });
+}
+
+async function loadProductResponse(id: string) {
+  const row = (await db('products as p')
+    .leftJoin('categories as c', 'c.id', 'p.category_id')
+    .leftJoin('units as u', 'u.id', 'p.base_unit_id')
+    .where('p.id', id)
+    .select('p.*', 'c.name as category_name', 'u.name as base_unit_name', 'u.symbol as base_unit_symbol')
+    .first()) as Record<string, unknown>;
+  const stockBase = await getStock(db, id);
+  const [hydrated] = await hydrate([row]);
+  return { ...hydrated, stockBase };
 }
 
 function applyProductRow(row: Record<string, unknown>) {
@@ -396,6 +433,128 @@ productsRouter.post(
   })
 );
 
+productsRouter.get(
+  '/:id/price-history',
+  authRequired,
+  requirePermission('stock.view'),
+  asyncHandler(async (req: Request, res: Response) => {
+    await getProduct(db, req.params.id as string);
+    res.json({ history: await listProductPriceHistory(req.params.id as string) });
+  })
+);
+
+productsRouter.patch(
+  '/:id/prices',
+  authRequired,
+  requirePermission('prices.edit'),
+  validateBody(priceUpdateSchema),
+  asyncHandler(async (req: Request, res: Response) => {
+    const user = req.auth!.user;
+    const body = req.body as z.infer<typeof priceUpdateSchema>;
+    const existing = await getProduct(db, req.params.id as string);
+
+    const changes = await db.transaction(async (trx) => {
+      const patch: Record<string, unknown> = { updated_at: trx.fn.now() };
+      const history: Array<{
+        priceType: 'selling' | 'purchase' | 'selling_unit';
+        productUnitId: string | null;
+        unitSymbol: string | null;
+        oldPrice: number | null;
+        newPrice: number | null;
+      }> = [];
+
+      if (body.pricePerBase !== undefined && body.pricePerBase !== existing.price_per_base) {
+        patch.price_per_base = body.pricePerBase;
+        history.push({
+          priceType: 'selling',
+          productUnitId: null,
+          unitSymbol: null,
+          oldPrice: existing.price_per_base,
+          newPrice: body.pricePerBase
+        });
+      }
+      if (body.costPerBase !== undefined && body.costPerBase !== existing.cost_per_base) {
+        patch.cost_per_base = body.costPerBase;
+        history.push({
+          priceType: 'purchase',
+          productUnitId: null,
+          unitSymbol: null,
+          oldPrice: existing.cost_per_base,
+          newPrice: body.costPerBase
+        });
+      }
+
+      for (const entry of body.unitPrices ?? []) {
+        if (entry.unitId === existing.base_unit_id) continue;
+        const conversion = (await trx('product_units as pu')
+          .join('units as u', 'u.id', 'pu.unit_id')
+          .where('pu.product_id', existing.id)
+          .where('pu.unit_id', entry.unitId)
+          .select('pu.id', 'pu.price_override', 'u.symbol')
+          .first()) as
+          | { id: string; price_override: number | null; symbol: string }
+          | undefined;
+        if (!conversion) throw badRequest('Unit is not configured for this product', 'unitPrices');
+        const oldOverride =
+          conversion.price_override === null || conversion.price_override === undefined
+            ? null
+            : Number(conversion.price_override);
+        if (oldOverride === entry.priceOverride) continue;
+
+        await trx('product_units')
+          .where({ id: conversion.id })
+          .update({ price_override: entry.priceOverride, updated_at: trx.fn.now() });
+
+        history.push({
+          priceType: 'selling_unit',
+          productUnitId: conversion.id,
+          unitSymbol: conversion.symbol,
+          oldPrice: conversion.price_override,
+          newPrice: entry.priceOverride
+        });
+      }
+
+      if (history.length === 0) throw badRequest('No price change supplied');
+
+      await trx('products').where({ id: existing.id }).update(patch);
+      for (const entry of history) {
+        await recordPriceHistory(trx, {
+          productId: existing.id,
+          productName: existing.name,
+          priceType: entry.priceType,
+          productUnitId: entry.productUnitId,
+          unitSymbol: entry.unitSymbol,
+          oldPrice: entry.oldPrice,
+          newPrice: entry.newPrice,
+          reason: body.reason ?? null,
+          userId: user.id
+        });
+      }
+
+      await writeAudit(trx, {
+        userId: user.id,
+        action: 'product.prices_updated',
+        entity: 'products',
+        entityId: existing.id,
+        details: {
+          reason: body.reason ?? null,
+          changes: history.map((entry) => ({
+            priceType: entry.priceType,
+            unitSymbol: entry.unitSymbol,
+            from: entry.oldPrice,
+            to: entry.newPrice
+          }))
+        }
+      });
+
+      return history;
+    });
+
+    const product = await loadProductResponse(existing.id);
+    res.json({ product, changes });
+  })
+);
+
 productsRouter.patch(
   '/:id',
   authRequired,
@@ -457,6 +616,15 @@ productsRouter.patch(
       }
 
       if (body.pricePerBase !== undefined && body.pricePerBase !== existing.price_per_base) {
+        await recordPriceHistory(trx, {
+          productId: existing.id,
+          productName: existing.name,
+          priceType: 'selling',
+          oldPrice: existing.price_per_base,
+          newPrice: body.pricePerBase,
+          reason: body.reason ?? null,
+          userId: user.id
+        });
         await writeAudit(trx, {
           userId: user.id,
           action: 'product.price_change',
@@ -470,6 +638,15 @@ productsRouter.patch(
         });
       }
       if (body.costPerBase !== undefined && body.costPerBase !== existing.cost_per_base) {
+        await recordPriceHistory(trx, {
+          productId: existing.id,
+          productName: existing.name,
+          priceType: 'purchase',
+          oldPrice: existing.cost_per_base,
+          newPrice: body.costPerBase,
+          reason: body.reason ?? null,
+          userId: user.id
+        });
         await writeAudit(trx, {
           userId: user.id,
           action: 'product.cost_change',
@@ -485,15 +662,8 @@ productsRouter.patch(
       return rows[0]!;
     });
 
-    const row = (await db('products as p')
-      .leftJoin('categories as c', 'c.id', 'p.category_id')
-      .leftJoin('units as u', 'u.id', 'p.base_unit_id')
-      .where('p.id', updated.id as string)
-      .select('p.*', 'c.name as category_name', 'u.name as base_unit_name', 'u.symbol as base_unit_symbol')
-      .first()) as Record<string, unknown>;
-    const stockBase = await getStock(db, updated.id as string);
-    const [hydrated] = await hydrate([row]);
-    res.json({ product: { ...hydrated, stockBase } });
+    const product = await loadProductResponse(updated.id as string);
+    res.json({ product });
   })
 );
 

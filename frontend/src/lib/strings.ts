@@ -20,6 +20,7 @@ export const t = {
     stock: 'Products in stock',
     reports: 'Shop reports',
     sales: 'Sales history',
+    assistant: 'Business assistant',
     more: 'Shop management',
     staff: 'Workers',
     expenses: 'Shop costs',

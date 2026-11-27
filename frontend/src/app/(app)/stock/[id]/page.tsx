@@ -10,6 +10,7 @@ import {
   CalendarDays,
   Layers,
   Package,
+  PencilLine,
   SlidersHorizontal,
   Trash2,
   TrendingUp
@@ -24,6 +25,8 @@ import {
   AdjustStockDialog,
   StockInDialog
 } from '@/components/stock/stock-dialogs';
+import { PriceEditDialog } from '@/components/stock/price-edit-dialog';
+import { PriceHistory } from '@/components/stock/price-history';
 import { useCatalog, type CatalogProduct } from '@/lib/hooks';
 import { db } from '@/lib/db';
 import { apiRequest } from '@/lib/api';
@@ -53,6 +56,8 @@ function StockDetailContent() {
   const user = useAuthStore((state) => state.user);
   const [stockInOpen, setStockInOpen] = useState(false);
   const [adjustOpen, setAdjustOpen] = useState(false);
+  const [priceOpen, setPriceOpen] = useState(false);
+  const [historyVersion, setHistoryVersion] = useState(0);
   const [deleteOpen, setDeleteOpen] = useState(false);
   const [deleting, setDeleting] = useState(false);
 
@@ -139,6 +144,11 @@ function StockDetailContent() {
         subtitle={product.sku ? `SKU ${product.sku}` : product.barcode ? `Barcode ${product.barcode}` : 'No SKU'}
         actions={
           <>
+            {can(user, 'prices.edit') && (
+              <Button variant="outline" onClick={() => setPriceOpen(true)}>
+                <PencilLine size={15} /> Edit prices
+              </Button>
+            )}
             {can(user, 'stock.receive') && (
               <Button variant="outline" onClick={() => setStockInOpen(true)}>
                 <ArrowDownToLine size={15} /> {t.stock.stockIn}
@@ -293,6 +303,8 @@ function StockDetailContent() {
             </CardContent>
           </Card>
 
+          <PriceHistory productId={product.id} refreshKey={historyVersion} />
+
           <Card>
             <CardHeader>
               <CardTitle>Product details</CardTitle>
@@ -342,6 +354,12 @@ function StockDetailContent() {
         product={product}
         open={adjustOpen}
         onOpenChange={setAdjustOpen}
+      />
+      <PriceEditDialog
+        product={product}
+        open={priceOpen}
+        onOpenChange={setPriceOpen}
+        onSaved={() => setHistoryVersion((version) => version + 1)}
       />
       <Dialog
         open={deleteOpen}

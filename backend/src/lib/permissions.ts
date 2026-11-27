@@ -6,7 +6,9 @@ export const PERMISSION_FLAGS = [
   'sales.discount',
   'sales.void',
   'expenses.record',
-  'reports.view'
+  'reports.view',
+  'prices.edit',
+  'debts.manage'
 ] as const;
 
 export type PermissionFlag = (typeof PERMISSION_FLAGS)[number];
@@ -24,7 +26,9 @@ export const DEFAULT_EMPLOYEE_PERMISSIONS: Permissions = {
   'sales.discount': false,
   'sales.void': false,
   'expenses.record': false,
-  'reports.view': false
+  'reports.view': false,
+  'prices.edit': false,
+  'debts.manage': false
 };
 
 export function normalizePermissions(

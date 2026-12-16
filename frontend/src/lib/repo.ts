@@ -136,6 +136,25 @@ export async function recordSale(input: {
         });
       }
 
+      const demandByProduct = new Map<string, { qty: number; name: string }>();
+      for (const item of prepared) {
+        const current = demandByProduct.get(item.productId as string) ?? {
+          qty: 0,
+          name: item.productName
+        };
+        current.qty += Number(item.qtyBase);
+        demandByProduct.set(item.productId as string, current);
+      }
+      for (const [productId, demand] of demandByProduct) {
+        const stockRows = await db.stock_movements.where('productId').equals(productId).toArray();
+        const stock = stockRows.reduce((sum, row) => sum + Number(row.qtyBase), 0);
+        if (stock < demand.qty) {
+          throw new LocalRuleError(
+            `${demand.name} has only ${Math.max(0, stock)} base unit(s) in stock.`
+          );
+        }
+      }
+
       const discount = Math.max(0, roundTZS(input.discount));
       if (discount > subtotal) throw new LocalRuleError('Discount cannot exceed the subtotal');
       const total = subtotal - discount;
@@ -442,6 +461,11 @@ export async function recordPurchase(input: {
   supplierId: string | null;
   reference?: string | null;
   notes?: string | null;
+  transportCost?: number;
+  loadingCost?: number;
+  otherCost?: number;
+  paidVia?: Tender | null;
+  amountPaid?: number;
   items: PurchaseDraftItem[];
   user: User;
   device: Device | null;
@@ -453,6 +477,14 @@ export async function recordPurchase(input: {
 
   const purchaseId = uuid();
   const baseTime = Date.now();
+  const transportCost = Math.max(0, Math.round(Number(input.transportCost ?? 0)));
+  const loadingCost = Math.max(0, Math.round(Number(input.loadingCost ?? 0)));
+  const otherCost = Math.max(0, Math.round(Number(input.otherCost ?? 0)));
+  const extraCostTotal = transportCost + loadingCost + otherCost;
+  const paidVia = input.paidVia && ['cash', 'mpesa', 'tigopesa', 'airtel', 'bank'].includes(input.paidVia)
+    ? input.paidVia
+    : null;
+  const requestedPaid = Math.max(0, Math.round(Number(input.amountPaid ?? 0)));
 
   const purchase = await db.transaction(
     'rw',
@@ -478,7 +510,6 @@ export async function recordPurchase(input: {
           (stockMap.get(movement.productId) ?? 0) + Number(movement.qtyBase)
         );
       }
-      const purchaseCosts = new Map<string, { qtyBase: number; costValue: number }>();
 
       for (const [index, item] of input.items.entries()) {
         const product = await db.products.get(item.productId);
@@ -510,11 +541,6 @@ export async function recordPurchase(input: {
         total += lineTotal;
         unitCosts.push(unitCost);
 
-        const aggregate = purchaseCosts.get(product.id) ?? { qtyBase: 0, costValue: 0 };
-        aggregate.qtyBase += qtyBase;
-        aggregate.costValue += qtyBase * costPerBase;
-        purchaseCosts.set(product.id, aggregate);
-
         prepared.push({
           id: uuid(),
           purchaseId,
@@ -531,6 +557,33 @@ export async function recordPurchase(input: {
         });
       }
 
+      const baseForAllocation = prepared.reduce((sum, item) => sum + Number(item.lineTotal), 0);
+      let allocatedSoFar = 0;
+      const purchaseCosts = new Map<string, { qtyBase: number; costValue: number }>();
+      prepared.forEach((item, index) => {
+        const isLast = index === prepared.length - 1;
+        const rawAllocation =
+          baseForAllocation > 0
+            ? Math.floor((extraCostTotal * Number(item.lineTotal)) / baseForAllocation)
+            : Math.floor(extraCostTotal / prepared.length);
+        const allocated = isLast ? extraCostTotal - allocatedSoFar : rawAllocation;
+        const safeAllocated = Math.max(0, allocated);
+        allocatedSoFar += safeAllocated;
+        const actualLineTotal = Number(item.lineTotal) + safeAllocated;
+        const actualCostPerBase =
+          Number(item.qtyBase) > 0
+            ? Math.round(actualLineTotal / Number(item.qtyBase))
+            : Number(item.costPerBase);
+        item.allocatedExtraCost = safeAllocated;
+        item.actualCostPerBase = actualCostPerBase;
+        item.actualLineTotal = actualLineTotal;
+
+        const aggregate = purchaseCosts.get(item.productId!) ?? { qtyBase: 0, costValue: 0 };
+        aggregate.qtyBase += Number(item.qtyBase);
+        aggregate.costValue += actualLineTotal;
+        purchaseCosts.set(item.productId!, aggregate);
+      });
+
       const purchasedAt = new Date(baseTime).toISOString();
       const movementIds = prepared.map(() => uuid());
       const movements: StockMovement[] = prepared.map((item, index) => ({
@@ -538,7 +591,7 @@ export async function recordPurchase(input: {
         productId: item.productId as string,
         movementType: 'purchase',
         qtyBase: item.qtyBase,
-        unitCost: item.costPerBase,
+        unitCost: item.actualCostPerBase ?? item.costPerBase,
         referenceType: 'purchase',
         referenceId: purchaseId,
         userId: input.user.id,
@@ -553,6 +606,13 @@ export async function recordPurchase(input: {
         deviceId: input.device?.id ?? null,
         reference: input.reference ?? null,
         totalCost: total,
+        transportCost,
+        loadingCost,
+        otherCost,
+        extraCostTotal,
+        landedCost: total + extraCostTotal,
+        paidVia,
+        amountPaid: paidVia ? Math.min(requestedPaid, total + extraCostTotal) : 0,
         status: 'received',
         notes: input.notes ?? null,
         createdBy: input.user.id,
@@ -567,7 +627,7 @@ export async function recordPurchase(input: {
       await db.purchase_items.bulkPut(prepared);
       await db.stock_movements.bulkPut(movements);
 
-      // Weighted-average cost, matching the server calculation.
+      // Weighted-average cost using actual landed value, matching the server.
       for (const [productId, aggregate] of purchaseCosts) {
         if (aggregate.qtyBase <= 0) continue;
         const product = await db.products.get(productId);
@@ -606,6 +666,11 @@ export async function recordPurchase(input: {
             reference: input.reference ?? null,
             notes: input.notes ?? null,
             purchasedAt,
+            transportCost,
+            loadingCost,
+            otherCost,
+            paidVia,
+            amountPaid: paidVia ? Math.min(requestedPaid, total + extraCostTotal) : 0,
             items: prepared.map((item, index) => ({
               id: item.id,
               productId: item.productId,

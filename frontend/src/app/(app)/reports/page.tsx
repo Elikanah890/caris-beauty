@@ -19,6 +19,7 @@ import { Input, Label } from '@/components/ui/input';
 import { Badge } from '@/components/ui/badge';
 import { Card, CardContent, CardHeader, CardTitle } from '@/components/ui/card';
 import { PermissionGate } from '@/components/permission-gate';
+import { DataHealthCard } from '@/components/reports/data-health-card';
 const RevenueTrend = dynamic(
   () => import('@/components/dashboard/charts').then((mod) => mod.RevenueTrend),
   {
@@ -30,9 +31,14 @@ import { useSnapshot } from '@/lib/hooks';
 import { useAuthStore } from '@/store/auth-store';
 import {
   categoryBreakdown,
+  accountBalances,
   closeDay,
   includedSaleIds,
   periodRange,
+  productProfit,
+  purchaseReport,
+  lossReport,
+  stockValuation,
   profitLoss,
   shrinkage,
   slowMovers,
@@ -169,7 +175,30 @@ function ReportsContent() {
     const day = closeDay(snapshot, closeDate);
     const insights = computeInsights(snapshot);
     const ids = includedSaleIds(snapshot.sales, snapshot.payments, range);
-    return { range, totals, pnl, top, slow, staff, shrink, categories, trend, day, insights, ids };
+    const profits = productProfit(snapshot, range);
+    const valuation = stockValuation(snapshot);
+    const purchases = purchaseReport(snapshot, range);
+    const losses = lossReport(snapshot, range);
+    const balances = accountBalances(snapshot);
+    return {
+      range,
+      totals,
+      pnl,
+      top,
+      slow,
+      staff,
+      shrink,
+      categories,
+      trend,
+      day,
+      insights,
+      ids,
+      profits,
+      valuation,
+      purchases,
+      losses,
+      balances
+    };
   }, [snapshot, period, customFrom, customTo, topBy, closeDate]);
 
   if (!data) {
@@ -186,7 +215,7 @@ function ReportsContent() {
     );
   }
 
-  const { totals, pnl, top, slow, staff, shrink, categories, trend, day, insights } = data;
+  const { totals, pnl, top, slow, staff, shrink, categories, trend, day, insights, profits, valuation, purchases, losses, balances } = data;
   const periodLabel =
     period === 'custom'
       ? `${formatDate(new Date(`${customFrom}T00:00:00+03:00`), { day: 'numeric', month: 'short' })} – ${formatDate(new Date(`${customTo}T00:00:00+03:00`), { day: 'numeric', month: 'short' })}`
@@ -301,9 +330,21 @@ function ReportsContent() {
         <CardContent className="text-xs">
           <div className="grid gap-x-8 lg:grid-cols-2">
             <div>
-              <PnLRow label="Sales Revenue" value={formatTZS(pnl.revenue)} />
+              <PnLRow label="Sales (before discounts)" value={formatTZS(pnl.subtotal)} />
               <PnLRow
-                label="Cost of Goods Sold"
+                label="Discounts"
+                value={`−${formatTZS(pnl.discount)}`}
+                className="text-muted"
+              />
+              <PnLRow
+                label="Returns"
+                value={`−${formatTZS(pnl.returnsTotal)}`}
+                className="text-muted"
+              />
+              <div className="my-1 border-t border-dashed border-line" />
+              <PnLRow label="Net Sales" value={formatTZS(pnl.revenue)} strong />
+              <PnLRow
+                label="Cost of Goods Sold (landed)"
                 value={`−${formatTZS(pnl.cogs)}`}
                 className="text-muted"
               />
@@ -331,10 +372,15 @@ function ReportsContent() {
                   <p className="py-1 text-[11px] text-muted">No expenses in this period.</p>
                 )}
               </div>
+              <PnLRow
+                label="Inventory losses"
+                value={`−${formatTZS(pnl.inventoryLosses)}`}
+                className="text-muted"
+              />
               <div className="my-2 border-t border-dashed border-line" />
               <PnLRow
-                label="Total Expenses"
-                value={`−${formatTZS(pnl.expensesTotal)}`}
+                label="Total Expenses & Losses"
+                value={`−${formatTZS(pnl.expensesTotal + pnl.inventoryLosses)}`}
                 strong
               />
             </div>
@@ -344,7 +390,10 @@ function ReportsContent() {
           <div className="flex flex-wrap items-end justify-between gap-2">
             <div>
               <p className="text-[10px] font-semibold uppercase tracking-wide text-muted">
-                Net Profit
+                True Net Profit
+              </p>
+              <p className="mb-1 text-[9px] text-muted">
+                After discounts, landed COGS, expenses and inventory losses
               </p>
               <p
                 className={cn(
@@ -551,6 +600,187 @@ function ReportsContent() {
           </CardContent>
         </Card>
       </div>
+
+      <div className="mt-4 grid gap-4 lg:grid-cols-2">
+        <Card>
+          <CardHeader>
+            <CardTitle>Profit by product</CardTitle>
+            <Badge variant="default">{profits.length} products</Badge>
+          </CardHeader>
+          <CardContent className="overflow-x-auto">
+            {profits.length === 0 ? (
+              <EmptyState title="No product profit yet" description="Make a sale to see product-level profit." />
+            ) : (
+              <table className="table-base">
+                <thead>
+                  <tr>
+                    <th>Product</th>
+                    <th className="text-right">Qty</th>
+                    <th className="text-right">Revenue</th>
+                    <th className="text-right">Cost</th>
+                    <th className="text-right">Profit</th>
+                  </tr>
+                </thead>
+                <tbody>
+                  {profits.slice(0, 10).map((product) => (
+                    <tr key={product.productId}>
+                      <td>
+                        <Link href={`/stock/${product.productId}`} className="text-xs font-semibold text-ink hover:text-brand-700">
+                          {product.productName}
+                        </Link>
+                      </td>
+                      <td className="numeric text-right text-xs">{formatQty(product.qtyBase)}</td>
+                      <td className="numeric text-right text-xs">{formatTZS(product.revenue)}</td>
+                      <td className="numeric text-right text-xs text-muted">{formatTZS(product.cogs)}</td>
+                      <td className={`numeric text-right text-xs font-bold ${product.profit < 0 ? 'text-berry' : 'text-moss'}`}>
+                        {formatTZS(product.profit)}
+                      </td>
+                    </tr>
+                  ))}
+                </tbody>
+              </table>
+            )}
+          </CardContent>
+        </Card>
+
+        <Card>
+          <CardHeader>
+            <CardTitle>Stock valuation</CardTitle>
+            <Badge variant="info">{valuation.totals.products} products</Badge>
+          </CardHeader>
+          <CardContent>
+            <div className="grid grid-cols-3 gap-2">
+              <div className="rounded-xl bg-cream/70 px-3 py-2">
+                <p className="text-[9px] uppercase tracking-wide text-muted">Stock value</p>
+                <p className="numeric mt-0.5 text-xs font-bold text-ink">{formatTZS(valuation.totals.stockValue)}</p>
+              </div>
+              <div className="rounded-xl bg-cream/70 px-3 py-2">
+                <p className="text-[9px] uppercase tracking-wide text-muted">Retail value</p>
+                <p className="numeric mt-0.5 text-xs font-bold text-ink">{formatTZS(valuation.totals.retailValue)}</p>
+              </div>
+              <div className="rounded-xl bg-cream/70 px-3 py-2">
+                <p className="text-[9px] uppercase tracking-wide text-muted">Potential profit</p>
+                <p className="numeric mt-0.5 text-xs font-bold text-moss">{formatTZS(valuation.totals.potentialProfit)}</p>
+              </div>
+            </div>
+            <div className="mt-3 space-y-1">
+              {valuation.products.slice(0, 6).map((product) => (
+                <div key={product.productId} className="flex items-center justify-between gap-2 rounded-xl px-1 py-1.5">
+                  <div className="min-w-0">
+                    <p className="truncate text-[11px] font-semibold text-ink">{product.name}</p>
+                    <p className="text-[9px] text-muted">
+                      {formatQty(product.stockBase)} base · cost {formatTZS(product.costPerBase)}
+                    </p>
+                  </div>
+                  <span className="numeric text-[11px] font-bold text-ink">{formatTZS(product.stockValue)}</span>
+                </div>
+              ))}
+            </div>
+          </CardContent>
+        </Card>
+      </div>
+
+      <div className="mt-4 grid gap-4 lg:grid-cols-2">
+        <Card>
+          <CardHeader>
+            <CardTitle>Purchases & extra costs</CardTitle>
+            <Badge variant="default">{purchases.purchaseCount} purchases</Badge>
+          </CardHeader>
+          <CardContent>
+            <div className="grid grid-cols-2 gap-2">
+              {[
+                { label: 'Goods', value: purchases.goodsCost },
+                { label: 'Transport', value: purchases.transportCost },
+                { label: 'Loading', value: purchases.loadingCost },
+                { label: 'Other', value: purchases.otherCost },
+                { label: 'Extra total', value: purchases.extraCostTotal },
+                { label: 'Landed total', value: purchases.landedCost },
+                { label: 'Returns credit', value: purchases.returnsTotal },
+                { label: 'Net landed', value: purchases.netLandedCost }
+              ].map((item) => (
+                <div key={item.label} className="rounded-xl bg-cream/70 px-3 py-2">
+                  <p className="text-[9px] uppercase tracking-wide text-muted">{item.label}</p>
+                  <p className="numeric mt-0.5 text-xs font-bold text-ink">{formatTZS(item.value)}</p>
+                </div>
+              ))}
+            </div>
+          </CardContent>
+        </Card>
+
+        <Card>
+          <CardHeader>
+            <CardTitle>Losses & reversals</CardTitle>
+            <Badge variant={losses.totalLossValue > 0 ? 'danger' : 'success'}>
+              {losses.totalLossValue > 0 ? formatTZS(losses.totalLossValue) : 'Clean'}
+            </Badge>
+          </CardHeader>
+          <CardContent>
+            {losses.byReason.length === 0 && losses.voidedSales.count === 0 ? (
+              <EmptyState title="No losses recorded" description="No damaged, expired or voided records this period." />
+            ) : (
+              <div className="space-y-2">
+                {losses.byReason.map((row) => (
+                  <div key={row.reason} className="flex items-center justify-between rounded-xl border border-line px-3 py-2">
+                    <div>
+                      <p className="text-[11px] font-semibold capitalize text-ink">{row.reason.replace('_', ' ')}</p>
+                      <p className="text-[9px] text-muted">{row.count} adjustments · {formatQty(row.qtyBase)} base</p>
+                    </div>
+                    <p className="numeric text-[11px] font-bold text-berry">{formatTZS(row.value)}</p>
+                  </div>
+                ))}
+                <div className="flex items-center justify-between rounded-xl bg-cream/70 px-3 py-2 text-[11px]">
+                  <span className="text-muted">Voided sales</span>
+                  <span className="numeric font-semibold text-ink">
+                    {losses.voidedSales.count} · {formatTZS(losses.voidedSales.total)}
+                  </span>
+                </div>
+              </div>
+            )}
+          </CardContent>
+        </Card>
+      </div>
+
+      <Card className="mt-4">
+        <CardHeader>
+          <div className="flex flex-wrap items-center gap-2">
+            <CardTitle>Cash &amp; balances</CardTitle>
+            <Badge variant="brand">Separate from profit</Badge>
+          </div>
+          <Badge variant="default">All time</Badge>
+        </CardHeader>
+        <CardContent>
+          <div className="grid gap-2 sm:grid-cols-3 lg:grid-cols-5">
+            {balances.accounts.map((account) => (
+              <div key={account.account} className="rounded-xl border border-line px-3 py-2">
+                <p className="text-[10px] font-semibold uppercase tracking-wide text-muted">
+                  {account.label}
+                </p>
+                <p
+                  className={cn(
+                    'numeric mt-0.5 text-sm font-bold',
+                    account.net >= 0 ? 'text-ink' : 'text-berry'
+                  )}
+                >
+                  {signedTZS(account.net)}
+                </p>
+                <p className="mt-0.5 text-[9px] text-muted">
+                  In {formatTZS(account.inflows)} · Out {formatTZS(account.outflows)}
+                </p>
+              </div>
+            ))}
+          </div>
+          <div className="mt-2 flex flex-wrap items-center justify-between gap-2 rounded-xl bg-cream/70 px-3 py-2 text-[11px]">
+            <span className="text-muted">Net cash movement across accounts</span>
+            <span className="numeric font-semibold text-ink">{signedTZS(balances.totals.net)}</span>
+          </div>
+          <p className="mt-1.5 text-[10px] text-muted">
+            Receivables (customer credit): {formatTZS(balances.receivables)} · Cash/bank/mobile
+            balances track money movement, not profit.
+          </p>
+        </CardContent>
+      </Card>
+
+      <DataHealthCard />
 
       <div className="mt-4 grid gap-4 lg:grid-cols-2">
         <Card>

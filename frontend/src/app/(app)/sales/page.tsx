@@ -15,11 +15,12 @@ import { db } from '@/lib/db';
 import { useAuthStore } from '@/store/auth-store';
 import { can } from '@/lib/permissions';
 import { voidSaleLocal } from '@/lib/repo';
-import { requestSync } from '@/lib/sync';
+import { requestSync, pullAll } from '@/lib/sync';
+import { apiRequest } from '@/lib/api';
 import { inRange, periodRange } from '@/lib/reports';
 import { formatDateTime, formatQty, formatTZS } from '@/lib/format';
 import { t } from '@/lib/strings';
-import type { Period, Sale, Tender } from '@/lib/types';
+import type { Period, Sale, SaleItem, Tender } from '@/lib/types';
 
 const PERIODS: Array<{ id: Period; label: string }> = [
   { id: 'today', label: 'Today' },
@@ -57,6 +58,12 @@ function SalesContent() {
   const [selectedId, setSelectedId] = useState<string | null>(null);
   const [confirmOpen, setConfirmOpen] = useState(false);
   const [voiding, setVoiding] = useState(false);
+  const [returnItem, setReturnItem] = useState<SaleItem | null>(null);
+  const [returnQty, setReturnQty] = useState('1');
+  const [returnRefund, setReturnRefund] = useState('');
+  const [returnVia, setReturnVia] = useState<Tender>('cash');
+  const [returnRestock, setReturnRestock] = useState(true);
+  const [returning, setReturning] = useState(false);
 
   const range = useMemo(() => {
     if (period === 'custom') {
@@ -92,6 +99,38 @@ function SalesContent() {
       toast.error('Could not void sale', err instanceof Error ? err.message : undefined);
     } finally {
       setVoiding(false);
+    }
+  };
+
+  const submitReturn = async () => {
+    if (!returnItem || !selected) return;
+    const qty = Math.round(Number(returnQty));
+    if (!Number.isFinite(qty) || qty <= 0) {
+      toast.error('Enter a valid return quantity');
+      return;
+    }
+    setReturning(true);
+    try {
+      await apiRequest(`/sales/${selected.id}/returns`, {
+        method: 'POST',
+        body: {
+          saleItemId: returnItem.id,
+          qtyBase: qty,
+          refundAmount: returnRefund.trim() === '' ? undefined : Math.round(Number(returnRefund)),
+          restocked: returnRestock,
+          refundVia: returnVia === 'credit' ? 'cash' : returnVia,
+          reason: 'Partial sale return'
+        }
+      });
+      await pullAll();
+      toast.success('Return recorded', 'Stock and reports updated.');
+      setReturnItem(null);
+      setReturnQty('1');
+      setReturnRefund('');
+    } catch (err) {
+      toast.error('Could not record return', err instanceof Error ? err.message : undefined);
+    } finally {
+      setReturning(false);
     }
   };
 
@@ -255,6 +294,21 @@ function SalesContent() {
                       <p className="text-[11px] text-muted">
                         {formatQty(item.qty)} {item.unitSymbol} @ {formatTZS(item.pricePerUnit)}
                       </p>
+                      {canVoid && selected.status === 'completed' && (
+                        <button
+                          type="button"
+                          onClick={() => {
+                            setReturnItem(item);
+                            setReturnQty('1');
+                            setReturnRefund('');
+                            setReturnVia('cash');
+                            setReturnRestock(true);
+                          }}
+                          className="mt-1 text-[10px] font-semibold text-brand-700 underline"
+                        >
+                          Return item
+                        </button>
+                      )}
                     </div>
                     <p className="numeric shrink-0 font-semibold text-ink">{formatTZS(item.lineTotal)}</p>
                   </div>
@@ -304,6 +358,76 @@ function SalesContent() {
                 </Button>
               </div>
             )}
+          </div>
+        )}
+      </Dialog>
+
+      <Dialog
+        open={Boolean(returnItem)}
+        onOpenChange={(open) => !open && setReturnItem(null)}
+        title={returnItem ? `Return item · ${returnItem.productName}` : 'Return item'}
+        description={selected ? `Sale ${selected.receiptNo}` : undefined}
+        size="sm"
+        footer={
+          <>
+            <Button variant="outline" onClick={() => setReturnItem(null)} disabled={returning}>
+              Cancel
+            </Button>
+            <Button onClick={() => void submitReturn()} disabled={returning}>
+              {returning ? 'Saving…' : 'Record return'}
+            </Button>
+          </>
+        }
+      >
+        {returnItem && (
+          <div className="space-y-3 text-sm">
+            <div>
+              <Label htmlFor="return-qty">Quantity to return (base units)</Label>
+              <Input
+                id="return-qty"
+                type="number"
+                min={1}
+                max={Number(returnItem.qtyBase)}
+                value={returnQty}
+                onChange={(event) => setReturnQty(event.target.value)}
+              />
+              <p className="mt-1 text-[10px] text-muted">
+                Sold quantity: {formatQty(returnItem.qtyBase)} base units
+              </p>
+            </div>
+            <div>
+              <Label htmlFor="return-refund">Refund amount (optional, auto if blank)</Label>
+              <Input
+                id="return-refund"
+                type="number"
+                min={0}
+                value={returnRefund}
+                onChange={(event) => setReturnRefund(event.target.value)}
+              />
+            </div>
+            <div>
+              <Label htmlFor="return-via">Refund via</Label>
+              <select
+                id="return-via"
+                value={returnVia}
+                onChange={(event) => setReturnVia(event.target.value as Tender)}
+                className="field mt-1 w-full"
+              >
+                <option value="cash">Cash</option>
+                <option value="mpesa">M-Pesa</option>
+                <option value="tigopesa">Tigo Pesa</option>
+                <option value="airtel">Airtel Money</option>
+                <option value="bank">Bank</option>
+              </select>
+            </div>
+            <label className="flex items-center gap-2 text-xs text-muted">
+              <input
+                type="checkbox"
+                checked={returnRestock}
+                onChange={(event) => setReturnRestock(event.target.checked)}
+              />
+              Restock returned item
+            </label>
           </div>
         )}
       </Dialog>

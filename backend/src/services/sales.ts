@@ -5,9 +5,10 @@ import { lineCost, lineProfit, lineTotal, roundMoney } from '../lib/money';
 import { hasPermission } from '../lib/permissions';
 import type { AuthUser } from '../lib/types';
 import { uuid } from '../lib/ids';
-import { getProduct, resolveUnit } from './stock';
+import { getProduct, getStock, resolveUnit } from './stock';
 import { bumpReceiptSequence, nextReceiptNumber } from './devices';
 import { camelize } from '../lib/case';
+import { consumeBatches, restoreSaleBatches } from './batches';
 
 export const TENDERS = ['cash', 'mpesa', 'tigopesa', 'airtel', 'bank', 'credit'] as const;
 export type Tender = (typeof TENDERS)[number];
@@ -192,6 +193,27 @@ export async function createSale(
   if (discount > subtotal) throw badRequest('Discount cannot exceed the subtotal', 'discount');
   const total = subtotal - discount;
 
+  const demandByProduct = new Map<string, { qty: number; name: string }>();
+  for (const item of preparedItems) {
+    const productId = item.product_id as string;
+    const current = demandByProduct.get(productId) ?? {
+      qty: 0,
+      name: String(item.product_name ?? 'Product')
+    };
+    current.qty += Number(item.qty_base);
+    demandByProduct.set(productId, current);
+  }
+  for (const [productId, demand] of [...demandByProduct.entries()].sort(([a], [b]) => a.localeCompare(b))) {
+    await trx('products').where({ id: productId }).forUpdate().first();
+    const stock = await getStock(trx, productId);
+    if (stock < demand.qty) {
+      throw conflict(
+        'INSUFFICIENT_STOCK',
+        `${demand.name} has only ${Math.max(0, stock)} base unit(s) in stock.`
+      );
+    }
+  }
+
   const payments = input.payments ?? [];
   if (!Array.isArray(payments) || payments.length === 0) {
     throw badRequest('At least one payment is required', 'payments');
@@ -267,6 +289,15 @@ export async function createSale(
       device_id: input.deviceId
     }))
   );
+
+  for (const item of preparedItems) {
+    await consumeBatches(trx, {
+      saleId,
+      saleItemId: item.id as string,
+      productId: item.product_id as string,
+      qtyBase: Number(item.qty_base)
+    });
+  }
 
   await trx('payments').insert(
     payments.map((payment) => ({
@@ -355,6 +386,8 @@ export async function voidSale(
       })
     );
   }
+
+  await restoreSaleBatches(trx, saleId);
 
   await trx('payments')
     .where({ sale_id: saleId })

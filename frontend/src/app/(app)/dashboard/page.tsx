@@ -42,6 +42,7 @@ const RevenueTrend = dynamic(
   }
 );
 import { ActivityFeed } from '@/components/dashboard/activity-feed';
+import { TanzaniaClock } from '@/components/tanzania-clock';
 import { PermissionGate } from '@/components/permission-gate';
 import type { Insight } from '@/lib/types';
 
@@ -235,6 +236,7 @@ function DashboardContent() {
         subtitle={t.dashboard.subtitle}
         actions={
           <>
+            <TanzaniaClock className="lg:hidden" />
             <Button variant="outline" size="md" onClick={() => router.push('/reports')}>
               <Download size={15} />
               {t.dashboard.downloadReport}
@@ -279,10 +281,10 @@ function DashboardContent() {
         </div>
         <div className="animate-fade-up delay-3">
           <StatCard
-            label="Net Profit"
+            label="True Net Profit"
             value={formatTZS(todayPnl.netProfit)}
             icon={TrendingUp}
-            subtitle="After expenses"
+            subtitle="After expenses & losses"
             tone={
               todayPnl.netProfit >= 0
                 ? 'bg-[#eef4ec] text-moss'

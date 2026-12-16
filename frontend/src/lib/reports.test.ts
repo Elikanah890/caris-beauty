@@ -1,5 +1,6 @@
 import { describe, expect, it } from 'vitest';
 import {
+  accountBalances,
   closeDay,
   periodRange,
   profitLoss,
@@ -94,7 +95,7 @@ const expense: Expense = {
   category: 'Transport',
   description: 'Boda',
   amount: 500,
-  paidVia: 'cash',
+  paidVia: 'cash' as const,
   spentAt: '2026-10-24T08:00:00+03:00'
 };
 
@@ -140,7 +141,8 @@ describe('offline reports', () => {
     expect(result.grossProfit).toBe(2000);
     expect(result.expenses).toBe(500);
     expect(result.expenseCount).toBe(1);
-    expect(result.netProfit).toBe(1500);
+    expect(result.inventoryLosses).toBe(400);
+    expect(result.netProfit).toBe(1100);
     expect(result.saleCount).toBe(2);
     expect(result.averageSale).toBe(4000);
     expect(result.tenderBreakdown).toEqual({ cash: 6000, mpesa: 2000 });
@@ -236,7 +238,7 @@ describe('offline reports', () => {
     const day = closeDay(snapshot, '2026-10-24');
     expect(day.sales).toBe(5000);
     expect(day.cashExpected).toBe(5000);
-    expect(day.netProfit).toBe(500);
+    expect(day.netProfit).toBe(-700);
   });
 
   it('computes local profit and loss including expenses', () => {
@@ -261,7 +263,83 @@ describe('offline reports', () => {
     expect(result.grossProfit).toBe(1000);
     expect(result.expensesTotal).toBe(500);
     expect(result.expensesByCategory).toEqual({ Transport: 500 });
-    expect(result.netProfit).toBe(500);
-    expect(result.profitMargin).toBe(10);
+    expect(result.inventoryLosses).toBe(400);
+    expect(result.netProfit).toBe(100);
+    expect(result.profitMargin).toBe(2);
+  });
+
+  it('includes sale returns and purchase returns in reports and balances', () => {
+    const range = periodRange('today', null, null, NOW);
+    const snapshot = {
+      sales: [sale({ total: 4000, subtotal: 4000 })],
+      saleItems: [item({ qtyBase: 4, lineTotal: 4000, costPerBase: 550, profit: 1800 })],
+      payments: [payment({ amount: 4000, tender: 'cash' })],
+      expenses: [],
+      products: [product({ costPerBase: 550 })],
+      movements: [movement({ movementType: 'purchase', qtyBase: 10, unitCost: 550 })],
+      users: [],
+      customers: [],
+      categories,
+      purchases: [
+        {
+          id: 'purchase-1',
+          supplierId: null,
+          deviceId: null,
+          totalCost: 5000,
+          transportCost: 500,
+          extraCostTotal: 500,
+          landedCost: 5500,
+          paidVia: 'cash' as const,
+          amountPaid: 5500,
+          status: 'received' as const,
+          purchasedAt: '2026-10-24T08:00:00+03:00',
+          items: []
+        }
+      ],
+      purchaseItems: [],
+      saleReturns: [
+        {
+          id: 'sr-1',
+          saleId: 'sale-1',
+          saleItemId: 'item-1',
+          productId: 'product-1',
+          productName: 'Sugar',
+          qtyBase: 1,
+          refundAmount: 1000,
+          costPerBase: 550,
+          restocked: true,
+          refundVia: 'cash' as const,
+          createdAt: '2026-10-24T11:00:00+03:00'
+        }
+      ],
+      purchaseReturns: [
+        {
+          id: 'pr-1',
+          purchaseId: 'purchase-1',
+          purchaseItemId: 'pi-1',
+          batchId: 'b-1',
+          productId: 'product-1',
+          productName: 'Sugar',
+          qtyBase: 2,
+          creditAmount: 1100,
+          unitCost: 550,
+          createdAt: '2026-10-24T11:30:00+03:00'
+        }
+      ]
+    };
+    const totals = summary(snapshot, range);
+    expect(totals.grossSales).toBe(4000);
+    expect(totals.returnsTotal).toBe(1000);
+    expect(totals.sales).toBe(3000);
+    expect(totals.cogs).toBe(1650);
+    expect(totals.grossProfit).toBe(1350);
+    expect(totals.netProfit).toBe(1350);
+
+    const balances = accountBalances(snapshot);
+    const cash = balances.accounts.find((row) => row.account === 'cash');
+    expect(cash?.inflows).toBe(4000);
+    expect(cash?.purchaseOutflows).toBe(5500);
+    expect(cash?.refundOutflows).toBe(1000);
+    expect(cash?.net).toBe(-2500);
   });
 });

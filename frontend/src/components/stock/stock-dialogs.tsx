@@ -27,6 +27,8 @@ const productSchema = z
     sku: z.string().optional(),
     barcode: z.string().optional(),
     categoryId: z.string().optional(),
+    segment: z.string().optional(),
+    variant: z.string().optional(),
     baseUnitId: z.string().min(1, 'Choose a base unit'),
     pricePerBase: z.coerce.number().int().min(0),
     reorderLevelBase: z.coerce.number().int().min(0).default(0),
@@ -81,6 +83,8 @@ export function CreateProductDialog({
     resolver: zodResolver(productSchema),
     defaultValues: {
       name: '',
+      segment: '',
+      variant: '',
       baseUnitId: '00000000-0000-4000-8000-000000000001',
       pricePerBase: 0,
       reorderLevelBase: 0,
@@ -101,10 +105,34 @@ export function CreateProductDialog({
   const supplierId = watch('supplierId');
   const initialTotal = Math.max(0, Math.round((Number(quantity) || 0) * (Number(initialCost) || 0)));
 
+  const presetUnits = [
+    { label: 'Carton ×12', unitName: 'carton', factor: 12 },
+    { label: 'Carton ×24', unitName: 'carton', factor: 24 },
+    { label: 'Dozen', unitName: 'dozen', factor: 12 },
+    { label: 'Packet ×6', unitName: 'packet', factor: 6 },
+    { label: '1 kg = 1000 g', unitName: 'kilogram', factor: 1000 },
+    { label: 'Bag = 50 kg (50,000 g)', unitName: 'bag', factor: 50000 },
+    { label: '1 L = 1000 ml', unitName: 'litre', factor: 1000 }
+  ].filter((preset) => {
+    const found = units.find((unit) => unit.name === preset.unitName && !unit.isBase);
+    if (!found) return false;
+    if (preset.unitName === 'kilogram' || preset.unitName === 'bag') return baseUnit?.name === 'gram';
+    if (preset.unitName === 'litre') return baseUnit?.name === 'millilitre';
+    return baseUnit?.name !== 'gram' && baseUnit?.name !== 'millilitre';
+  });
+
+  const addPreset = (unitName: string, factor: number) => {
+    const unit = units.find((entry) => entry.name === unitName && !entry.isBase);
+    if (!unit) return;
+    append({ unitId: unit.id, factor, priceOverride: null });
+  };
+
   useEffect(() => {
     if (!open) return;
     reset({
       name: '',
+      segment: '',
+      variant: '',
       baseUnitId: '00000000-0000-4000-8000-000000000001',
       pricePerBase: 0,
       reorderLevelBase: 0,
@@ -173,6 +201,8 @@ export function CreateProductDialog({
             sku: values.sku || null,
             barcode: values.barcode || null,
             categoryId: values.categoryId || null,
+            segment: values.segment || null,
+            variant: values.variant || null,
             baseUnitId: values.baseUnitId,
             pricePerBase: values.pricePerBase,
             reorderLevelBase: values.reorderLevelBase,
@@ -229,6 +259,14 @@ export function CreateProductDialog({
           <div>
             <Label htmlFor="barcode">Barcode (optional)</Label>
             <Input id="barcode" placeholder="Scan or type" {...register('barcode')} />
+          </div>
+          <div>
+            <Label htmlFor="segment">Segment (optional)</Label>
+            <Input id="segment" placeholder="e.g. Skincare, Beverages" {...register('segment')} />
+          </div>
+          <div>
+            <Label htmlFor="variant">Variant (optional)</Label>
+            <Input id="variant" placeholder="e.g. 500ml, Large" {...register('variant')} />
           </div>
         </div>
 
@@ -338,6 +376,20 @@ export function CreateProductDialog({
               <Plus size={13} /> Add unit
             </Button>
           </div>
+          {presetUnits.length > 0 && (
+            <div className="mb-2 flex flex-wrap gap-1.5">
+              {presetUnits.map((preset) => (
+                <button
+                  key={preset.label}
+                  type="button"
+                  onClick={() => addPreset(preset.unitName, preset.factor)}
+                  className="rounded-full border border-line bg-white px-2.5 py-1 text-[10px] font-medium text-muted transition hover:border-brand-300 hover:text-ink"
+                >
+                  + {preset.label}
+                </button>
+              ))}
+            </div>
+          )}
           {fields.length === 0 && (
             <p className="rounded-xl bg-cream px-3 py-2 text-[11px] text-muted">
               This product will sell in its base unit only.

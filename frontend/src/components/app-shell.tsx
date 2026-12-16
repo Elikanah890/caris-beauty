@@ -28,11 +28,12 @@ import { useSyncStore } from '@/store/sync-store';
 import { can } from '@/lib/permissions';
 import { t } from '@/lib/strings';
 import { cn } from '@/lib/utils';
-import { formatDate } from '@/lib/format';
 import { BrandLockup, BrandMark } from './brand-mark';
 import { SyncStatus } from './sync-status';
 import { InstallPwaButton } from './install-pwa-button';
 import { SyncEngine } from './sync-engine';
+import { TanzaniaClock } from './tanzania-clock';
+import { NotificationBell } from './notification-bell';
 import { logoutOnline } from '@/lib/auth';
 import { clearAccessToken } from '@/lib/token';
 import { toast } from './ui/toast';
@@ -239,13 +240,9 @@ export function AppShell({ children }: { children: React.ReactNode }) {
                 <p className="text-[11px] font-semibold uppercase tracking-[0.14em] text-muted">
                   {business?.name ?? 'Your shop'}
                 </p>
-                <p className="text-sm font-medium text-ink">
-                  {formatDate(new Date(), {
-                    weekday: 'long',
-                    day: 'numeric',
-                    month: 'long'
-                  })}
-                </p>
+                <div className="mt-1 flex items-center gap-2">
+                  <TanzaniaClock showDate />
+                </div>
               </div>
             </div>
 
@@ -267,6 +264,7 @@ export function AppShell({ children }: { children: React.ReactNode }) {
                   <kbd className="ml-2 rounded-md bg-cream px-1.5 py-0.5 text-[10px] text-muted">⌘K</kbd>
                 </button>
               )}
+              <NotificationBell />
               <SyncStatus />
               {user.role === 'owner' && (
                 <button

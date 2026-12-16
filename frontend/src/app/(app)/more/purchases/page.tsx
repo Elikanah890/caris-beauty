@@ -27,6 +27,7 @@ import { useAuthStore } from '@/store/auth-store';
 import { recordPurchase, LocalRuleError } from '@/lib/repo';
 import { db } from '@/lib/db';
 import { apiRequest } from '@/lib/api';
+import { pullAll } from '@/lib/sync';
 import { defaultChoice, roundTZS } from '@/lib/pricing';
 import { eatDateKey, formatDate, formatQty, formatTZS } from '@/lib/format';
 import { t } from '@/lib/strings';
@@ -44,7 +45,12 @@ interface DraftRow {
 const headerSchema = z.object({
   supplierId: z.string().optional(),
   reference: z.string().optional(),
-  notes: z.string().optional()
+  notes: z.string().optional(),
+  transportCost: z.string().optional(),
+  loadingCost: z.string().optional(),
+  otherCost: z.string().optional(),
+  paidVia: z.string().optional(),
+  amountPaid: z.string().optional()
 });
 
 type HeaderForm = z.infer<typeof headerSchema>;
@@ -82,17 +88,38 @@ function PurchasesContent() {
   const [supplierPhone, setSupplierPhone] = useState('');
   const [supplierError, setSupplierError] = useState<string | null>(null);
   const [savingSupplier, setSavingSupplier] = useState(false);
+  const [voiding, setVoiding] = useState(false);
+  const [returnItem, setReturnItem] = useState<PurchaseItem | null>(null);
+  const [returnQty, setReturnQty] = useState('1');
+  const [returnReason, setReturnReason] = useState('');
+  const [returning, setReturning] = useState(false);
 
   const {
     register,
     handleSubmit,
     reset,
     setValue,
+    watch,
     formState: { isSubmitting }
   } = useForm<HeaderForm>({
     resolver: zodResolver(headerSchema),
-    defaultValues: { supplierId: '', reference: '', notes: '' }
+    defaultValues: {
+      supplierId: '',
+      reference: '',
+      notes: '',
+      transportCost: '',
+      loadingCost: '',
+      otherCost: '',
+      paidVia: 'cash',
+      amountPaid: ''
+    }
   });
+
+  const draftExtraCost = roundTZS(
+    (Number(watch('transportCost')) || 0) +
+      (Number(watch('loadingCost')) || 0) +
+      (Number(watch('otherCost')) || 0)
+  );
 
   const monthKey = eatDateKey().slice(0, 7);
   const monthSpend = (purchases ?? [])
@@ -213,11 +240,27 @@ function PurchasesContent() {
       qty: Number(row.qty),
       costPerUnit: Number(row.costPerUnit) || 0
     }));
+    const goodsTotal = items.reduce(
+      (sum, item) => sum + roundTZS(item.qty * item.costPerUnit),
+      0
+    );
+    const extraTotal =
+      (Number(header.transportCost) || 0) +
+      (Number(header.loadingCost) || 0) +
+      (Number(header.otherCost) || 0);
+    const landedTotal = goodsTotal + extraTotal;
+    const paidInput = header.amountPaid?.trim() ?? '';
+    const amountPaid = paidInput === '' ? landedTotal : Math.max(0, Number(paidInput) || 0);
     try {
       await recordPurchase({
         supplierId: header.supplierId,
         reference: header.reference || null,
         notes: header.notes || null,
+        transportCost: Number(header.transportCost) || 0,
+        loadingCost: Number(header.loadingCost) || 0,
+        otherCost: Number(header.otherCost) || 0,
+        paidVia: (header.paidVia || 'cash') as Purchase['paidVia'],
+        amountPaid,
         items,
         user,
         device
@@ -227,7 +270,16 @@ function PurchasesContent() {
         `${items.length} item${items.length === 1 ? '' : 's'} added.`
       );
       setOpen(false);
-      reset({ supplierId: '', reference: '', notes: '' });
+      reset({
+        supplierId: '',
+        reference: '',
+        notes: '',
+        transportCost: '',
+        loadingCost: '',
+        otherCost: '',
+        paidVia: 'cash',
+        amountPaid: ''
+      });
       setRows([{ key: uuid(), productId: '', unitId: '', qty: '1', costPerUnit: '' }]);
       setSupplierOpen(false);
       setSupplierName('');
@@ -235,6 +287,52 @@ function PurchasesContent() {
       setSupplierError(null);
     } catch (err) {
       setError(err instanceof LocalRuleError ? err.message : 'Could not record purchase');
+    }
+  };
+
+  const submitPurchaseReturn = async () => {
+    if (!detail || !returnItem) return;
+    const qty = Math.round(Number(returnQty));
+    if (!Number.isFinite(qty) || qty <= 0) {
+      toast.error('Enter a valid return quantity');
+      return;
+    }
+    setReturning(true);
+    try {
+      await apiRequest(`/purchases/${detail.id}/returns`, {
+        method: 'POST',
+        body: { purchaseItemId: returnItem.id, qtyBase: qty, reason: returnReason.trim() || null }
+      });
+      await pullAll();
+      toast.success('Purchase return recorded', 'Stock, batch and cost updated.');
+      setReturnItem(null);
+      setReturnQty('1');
+      setReturnReason('');
+      setDetail(null);
+    } catch (err) {
+      toast.error('Could not return item', err instanceof Error ? err.message : undefined);
+    } finally {
+      setReturning(false);
+    }
+  };
+
+  const voidPurchase = async () => {
+    if (!detail) return;
+    if (typeof navigator !== 'undefined' && !navigator.onLine) {
+      toast.error('Voiding a purchase needs internet');
+      return;
+    }
+    if (!window.confirm('Void this purchase? Stock and purchase batches will be reversed.')) return;
+    setVoiding(true);
+    try {
+      await apiRequest(`/purchases/${detail.id}/void`, { method: 'POST' });
+      await pullAll();
+      toast.success('Purchase voided', 'Stock and batches were reversed.');
+      setDetail(null);
+    } catch (err) {
+      toast.error('Could not void purchase', err instanceof Error ? err.message : undefined);
+    } finally {
+      setVoiding(false);
     }
   };
 
@@ -318,16 +416,24 @@ function PurchasesContent() {
                 <div className="min-w-0 flex-1">
                   <div className="flex flex-wrap items-center gap-2">
                     <p className="text-xs font-semibold text-ink">
-                      {purchase.supplierName ?? 'No supplier'}
+                      {purchase.supplierName ??
+                        (suppliers ?? []).find((supplier) => supplier.id === purchase.supplierId)?.name ??
+                        'No supplier'}
                     </p>
                     {purchase.reference && <Badge variant="default">{purchase.reference}</Badge>}
+                    {purchase.status === 'voided' && <Badge variant="danger">Voided</Badge>}
                   </div>
                   <p className="text-[10px] text-muted">
                     {formatDate(purchase.purchasedAt)} · {purchase.items.length} item
                     {purchase.items.length === 1 ? '' : 's'} · {purchase.createdByName ?? '—'}
                   </p>
                 </div>
-                <p className="numeric text-sm font-bold text-ink">{formatTZS(purchase.totalCost)}</p>
+                <p className="numeric text-sm font-bold text-ink">
+                  {formatTZS(
+                    purchase.landedCost ??
+                      Number(purchase.totalCost) + Number(purchase.extraCostTotal ?? 0)
+                  )}
+                </p>
                 <ChevronRight size={15} className="text-muted" />
               </button>
             ))}
@@ -530,15 +636,99 @@ function PurchasesContent() {
                 );
               })}
             </div>
-            <div className="flex items-center justify-between border-t border-line px-3 py-2.5">
-              <span className="text-[11px] text-muted">Total cost</span>
-              <span className="numeric font-display text-lg font-semibold text-ink">
-                {formatTZS(draftTotal)}
-              </span>
+            <div className="space-y-1.5 border-t border-line px-3 py-2.5">
+              <div className="flex items-center justify-between text-[11px] text-muted">
+                <span>Goods cost</span>
+                <span className="numeric font-semibold text-ink">{formatTZS(draftTotal)}</span>
+              </div>
+              <div className="flex items-center justify-between text-[11px] text-muted">
+                <span>Extra costs</span>
+                <span className="numeric font-semibold text-ink">{formatTZS(draftExtraCost)}</span>
+              </div>
+              <div className="flex items-center justify-between border-t border-line/70 pt-1.5">
+                <span className="text-[11px] font-semibold text-ink">Total landed cost</span>
+                <span className="numeric font-display text-lg font-semibold text-ink">
+                  {formatTZS(draftTotal + draftExtraCost)}
+                </span>
+              </div>
+            </div>
+          </div>
+
+          <div className="rounded-2xl border border-line p-3">
+            <p className="text-[11px] font-semibold text-ink">Additional purchasing costs</p>
+            <p className="mt-0.5 text-[10px] text-muted">
+              Allocated across items by value and added to the actual acquisition cost and COGS.
+            </p>
+            <div className="mt-2 grid gap-2 sm:grid-cols-3">
+              <div>
+                <Label htmlFor="purchase-transport" className="mb-1 text-[9px]">
+                  Transport (usafiri)
+                </Label>
+                <Input
+                  id="purchase-transport"
+                  type="number"
+                  min={0}
+                  step={1}
+                  placeholder="0"
+                  {...register('transportCost')}
+                />
+              </div>
+              <div>
+                <Label htmlFor="purchase-loading" className="mb-1 text-[9px]">
+                  Loading (kupakia)
+                </Label>
+                <Input
+                  id="purchase-loading"
+                  type="number"
+                  min={0}
+                  step={1}
+                  placeholder="0"
+                  {...register('loadingCost')}
+                />
+              </div>
+              <div>
+                <Label htmlFor="purchase-other" className="mb-1 text-[9px]">
+                  Other costs
+                </Label>
+                <Input
+                  id="purchase-other"
+                  type="number"
+                  min={0}
+                  step={1}
+                  placeholder="0"
+                  {...register('otherCost')}
+                />
+              </div>
             </div>
           </div>
 
           <div>
+            <div className="grid gap-3 sm:grid-cols-2">
+              <div>
+                <Label htmlFor="purchase-paid-via" className="mb-1 text-[9px]">
+                  Paid via
+                </Label>
+                <Select id="purchase-paid-via" {...register('paidVia')}>
+                  <option value="cash">Cash</option>
+                  <option value="mpesa">M-Pesa</option>
+                  <option value="tigopesa">Tigo Pesa</option>
+                  <option value="airtel">Airtel Money</option>
+                  <option value="bank">Bank</option>
+                </Select>
+              </div>
+              <div>
+                <Label htmlFor="purchase-amount-paid" className="mb-1 text-[9px]">
+                  Amount paid now
+                </Label>
+                <Input
+                  id="purchase-amount-paid"
+                  type="number"
+                  min={0}
+                  placeholder="Blank = full landed cost"
+                  {...register('amountPaid')}
+                />
+              </div>
+            </div>
             <Label htmlFor="purchase-notes">Notes (optional)</Label>
             <Input id="purchase-notes" {...register('notes')} />
           </div>
@@ -576,18 +766,136 @@ function PurchasesContent() {
                   <div>
                     <p className="text-xs font-semibold text-ink">{item.productName}</p>
                     <p className="text-[10px] text-muted">
-                      {formatQty(item.qty)} {item.unitSymbol} · {formatTZS(item.costPerBase)}/base
+                      {formatQty(item.qty)} {item.unitSymbol} ·{' '}
+                      {formatTZS(item.actualCostPerBase ?? item.costPerBase)}/base actual
                     </p>
+                    {(item.allocatedExtraCost ?? 0) > 0 && (
+                      <p className="text-[10px] text-muted">
+                        Includes {formatTZS(item.allocatedExtraCost ?? 0)} extra cost
+                      </p>
+                    )}
+                    {detail.status === 'received' && (
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setReturnItem(item);
+                          setReturnQty('1');
+                          setReturnReason('');
+                        }}
+                        className="mt-1 text-[10px] font-semibold text-brand-700 underline"
+                      >
+                        Return to supplier
+                      </button>
+                    )}
                   </div>
-                  <p className="numeric text-xs font-bold text-ink">{formatTZS(item.lineTotal)}</p>
+                  <p className="numeric text-xs font-bold text-ink">
+                    {formatTZS(item.actualLineTotal ?? item.lineTotal)}
+                  </p>
                 </div>
               ))}
             </div>
-            <div className="mt-3 flex items-center justify-between rounded-xl bg-ink px-3 py-2.5 text-white">
-              <span className="text-xs">Total</span>
-              <span className="numeric text-sm font-bold">{formatTZS(detail.totalCost)}</span>
+            <div className="mt-3 space-y-1 rounded-xl bg-cream/60 px-3 py-2 text-[11px] text-muted">
+              <div className="flex justify-between">
+                <span>Goods</span>
+                <span className="numeric font-semibold text-ink">{formatTZS(detail.totalCost)}</span>
+              </div>
+              <div className="flex justify-between">
+                <span>Transport</span>
+                <span className="numeric font-semibold text-ink">{formatTZS(detail.transportCost ?? 0)}</span>
+              </div>
+              <div className="flex justify-between">
+                <span>Loading</span>
+                <span className="numeric font-semibold text-ink">{formatTZS(detail.loadingCost ?? 0)}</span>
+              </div>
+              <div className="flex justify-between">
+                <span>Other</span>
+                <span className="numeric font-semibold text-ink">{formatTZS(detail.otherCost ?? 0)}</span>
+              </div>
             </div>
+            <div className="mt-2 flex items-center justify-between rounded-xl bg-ink px-3 py-2.5 text-white">
+              <span className="text-xs">Total landed</span>
+              <span className="numeric text-sm font-bold">
+                {formatTZS(detail.landedCost ?? detail.totalCost + (detail.extraCostTotal ?? 0))}
+              </span>
+            </div>
+            {returnItem && detail.status === 'received' && (
+              <div className="mt-3 rounded-xl border border-line p-3">
+                <p className="text-xs font-semibold text-ink">
+                  Return {returnItem.productName} to supplier
+                </p>
+                <div className="mt-2 grid gap-2 sm:grid-cols-2">
+                  <div>
+                    <Label htmlFor="purchase-return-qty" className="mb-1 text-[9px]">
+                      Quantity (base units)
+                    </Label>
+                    <Input
+                      id="purchase-return-qty"
+                      type="number"
+                      min={1}
+                      max={Number(returnItem.qtyBase)}
+                      value={returnQty}
+                      onChange={(event) => setReturnQty(event.target.value)}
+                    />
+                  </div>
+                  <div>
+                    <Label htmlFor="purchase-return-reason" className="mb-1 text-[9px]">
+                      Reason (optional)
+                    </Label>
+                    <Input
+                      id="purchase-return-reason"
+                      value={returnReason}
+                      onChange={(event) => setReturnReason(event.target.value)}
+                      placeholder="Damaged / wrong item"
+                    />
+                  </div>
+                </div>
+                <div className="mt-2 flex justify-end gap-2">
+                  <Button
+                    type="button"
+                    variant="outline"
+                    size="sm"
+                    onClick={() => setReturnItem(null)}
+                    disabled={returning}
+                  >
+                    Cancel
+                  </Button>
+                  <Button
+                    type="button"
+                    size="sm"
+                    onClick={() => void submitPurchaseReturn()}
+                    disabled={returning}
+                  >
+                    {returning ? <Loader2 size={13} className="animate-spin" /> : null}
+                    Record return
+                  </Button>
+                </div>
+              </div>
+            )}
+            {detail.paidVia && (
+              <p className="mt-2 text-[11px] text-muted">
+                Paid via {detail.paidVia} · {formatTZS(Number(detail.amountPaid ?? 0))}
+              </p>
+            )}
+            {detail.status === 'voided' && (
+              <p className="mt-2 rounded-xl bg-[#fbecef] px-3 py-2 text-[11px] font-medium text-berry">
+                This purchase was voided.
+              </p>
+            )}
             {detail.notes && <p className="mt-2 text-[11px] text-muted">{detail.notes}</p>}
+            {detail.status !== 'voided' && (
+              <div className="mt-3 flex justify-end">
+                <Button
+                  type="button"
+                  variant="outline"
+                  onClick={() => void voidPurchase()}
+                  disabled={voiding}
+                  className="text-berry"
+                >
+                  {voiding ? <Loader2 size={14} className="animate-spin" /> : <Trash2 size={14} />}
+                  Void purchase
+                </Button>
+              </div>
+            )}
           </div>
         )}
       </Dialog>

@@ -27,6 +27,7 @@ import {
 } from '@/components/stock/stock-dialogs';
 import { PriceEditDialog } from '@/components/stock/price-edit-dialog';
 import { PriceHistory } from '@/components/stock/price-history';
+import { ProductBatches } from '@/components/stock/product-batches';
 import { useCatalog, type CatalogProduct } from '@/lib/hooks';
 import { db } from '@/lib/db';
 import { apiRequest } from '@/lib/api';
@@ -45,7 +46,10 @@ const TYPE_LABEL: Record<StockMovement['movementType'], string> = {
   adjustment: 'Adjustment',
   return: 'Sale return',
   sale_void: 'Void return',
-  opening: 'Opening stock'
+  opening: 'Opening stock',
+  purchase_void: 'Purchase void',
+  sale_return: 'Sale return',
+  purchase_return: 'Purchase return'
 };
 
 function StockDetailContent() {
@@ -305,6 +309,8 @@ function StockDetailContent() {
 
           <PriceHistory productId={product.id} refreshKey={historyVersion} />
 
+          <ProductBatches productId={product.id} refreshKey={historyVersion} />
+
           <Card>
             <CardHeader>
               <CardTitle>Product details</CardTitle>
@@ -314,6 +320,18 @@ function StockDetailContent() {
                 <span className="text-muted">Base unit</span>
                 <span className="font-semibold text-ink">{product.baseUnitName ?? '—'}</span>
               </div>
+              {product.segment && (
+                <div className="flex justify-between border-b border-line/70 py-1.5">
+                  <span className="text-muted">Segment</span>
+                  <span className="font-semibold text-ink">{product.segment}</span>
+                </div>
+              )}
+              {product.variant && (
+                <div className="flex justify-between border-b border-line/70 py-1.5">
+                  <span className="text-muted">Variant</span>
+                  <span className="font-semibold text-ink">{product.variant}</span>
+                </div>
+              )}
               <div className="flex justify-between border-b border-line/70 py-1.5">
                 <span className="text-muted">Cost per base</span>
                 <span className="numeric font-semibold text-ink">{formatTZS(product.costPerBase)}</span>

@@ -7,6 +7,7 @@ import { hasPermission } from '../lib/permissions';
 import { authRequired, requirePermission } from '../middleware/auth';
 import { validateBody, validateQuery } from '../middleware/validate';
 import { createSale, getSaleDetail, listSales, voidSale, TENDERS } from '../services/sales';
+import { createSaleReturn } from '../services/returns';
 
 export const salesRouter = Router();
 
@@ -111,5 +112,28 @@ salesRouter.post(
   asyncHandler(async (req: Request, res: Response) => {
     const sale = await db.transaction((trx) => voidSale(trx, req.auth!.user, req.params.id as string));
     res.json({ sale });
+  })
+);
+
+const saleReturnSchema = z.object({
+  saleItemId: z.string().uuid(),
+  qtyBase: z.coerce.number().int().positive(),
+  refundAmount: z.coerce.number().int().min(0).optional(),
+  restocked: z.boolean().optional(),
+  refundVia: z.enum(['cash', 'mpesa', 'tigopesa', 'airtel', 'bank']).optional(),
+  reason: z.string().max(300).nullable().optional()
+});
+
+salesRouter.post(
+  '/:id/returns',
+  authRequired,
+  requirePermission('sales.void'),
+  validateBody(saleReturnSchema),
+  asyncHandler(async (req: Request, res: Response) => {
+    const body = req.body as z.infer<typeof saleReturnSchema>;
+    const record = await db.transaction((trx) =>
+      createSaleReturn(trx, req.auth!.user, req.params.id as string, body)
+    );
+    res.status(201).json({ return: record });
   })
 );

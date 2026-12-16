@@ -62,21 +62,47 @@ export async function getSummary(range: Range) {
     .select('p.tender')
     .sum({ amount: 'p.amount' })) as Array<{ tender: string; amount: string }>;
 
-  const sales = Number(salesRow?.sales ?? 0);
-  const cogs = Number(cogsRow?.cogs ?? 0);
+  const lossRow = (await db('stock_movements')
+    .where('movement_type', 'adjustment')
+    .where('qty_base', '<', 0)
+    .whereBetween('created_at', [range.from, range.to])
+    .select(db.raw('COALESCE(SUM(ABS(qty_base) * COALESCE(unit_cost, 0)), 0)::bigint as losses'))
+    .first()) as { losses: string | number } | undefined;
+
+  const returnRows = (await db('sale_returns')
+    .whereBetween('created_at', [range.from, range.to])
+    .select(
+      db.raw('COUNT(*)::int as count'),
+      db.raw('COALESCE(SUM(refund_amount), 0)::bigint as refund_total'),
+      db.raw('COALESCE(SUM(CASE WHEN restocked THEN qty_base * cost_per_base ELSE 0 END), 0)::bigint as cogs_reversed')
+    )
+    .first()) as { count: number; refund_total: string | number; cogs_reversed: string | number } | undefined;
+
+  const returnsCount = Number(returnRows?.count ?? 0);
+  const returnsTotal = Number(returnRows?.refund_total ?? 0);
+  const returnsCogsReversed = Number(returnRows?.cogs_reversed ?? 0);
+  const grossSales = Number(salesRow?.sales ?? 0);
+  const sales = grossSales - returnsTotal;
+  const cogs = Math.max(0, Number(cogsRow?.cogs ?? 0) - returnsCogsReversed);
   const expenses = Number(expenseRow?.expenses ?? 0);
+  const inventoryLosses = Number(lossRow?.losses ?? 0);
   const grossProfit = sales - cogs;
 
   return {
     from: range.from.toISOString(),
     to: range.to.toISOString(),
     sales,
+    grossSales,
+    returnsCount,
+    returnsTotal,
+    returnsCogsReversed,
     subtotal: Number(salesRow?.subtotal ?? 0),
     discount: Number(salesRow?.discount ?? 0),
     cogs,
     grossProfit,
     expenses,
-    netProfit: grossProfit - expenses,
+    inventoryLosses,
+    netProfit: grossProfit - expenses - inventoryLosses,
     saleCount: Number(salesRow?.sale_count ?? 0),
     averageSale: salesRow && salesRow.sale_count > 0 ? Math.round(sales / salesRow.sale_count) : 0,
     tenderBreakdown: Object.fromEntries(
@@ -102,7 +128,26 @@ export async function getTopProducts(range: Range, limit: number, by: 'qty' | 'r
     .limit(limit);
   query.orderBy(by === 'qty' ? 'qty_base' : 'revenue', 'desc');
   const rows = (await query) as Record<string, unknown>[];
-  return rows.map((r) => camelize<Record<string, unknown>>(r));
+  const mapped = rows.map((r) => camelize<Record<string, unknown>>(r));
+
+  const returns = (await db('sale_returns')
+    .whereBetween('created_at', [range.from, range.to])
+    .groupBy('product_id')
+    .select(
+      'product_id',
+      db.raw('COALESCE(SUM(qty_base), 0)::bigint as qty_base'),
+      db.raw('COALESCE(SUM(refund_amount), 0)::bigint as revenue'),
+      db.raw('COALESCE(SUM(CASE WHEN restocked THEN qty_base * cost_per_base ELSE 0 END), 0)::bigint as cogs')
+    )) as Array<{ product_id: string | null; qty_base: number; revenue: number; cogs: number }>;
+  const returnByProduct = new Map(returns.map((row) => [row.product_id, row]));
+  for (const row of mapped) {
+    const ret = returnByProduct.get((row.productId as string | null) ?? null);
+    if (!ret) continue;
+    row.qtyBase = Number(row.qtyBase ?? 0) - Number(ret.qty_base ?? 0);
+    row.revenue = Number(row.revenue ?? 0) - Number(ret.revenue ?? 0);
+    row.profit = Number(row.profit ?? 0) - (Number(ret.revenue ?? 0) - Number(ret.cogs ?? 0));
+  }
+  return mapped.filter((row) => Number(row.qtyBase ?? 0) > 0 || Number(row.revenue ?? 0) !== 0);
 }
 
 export async function getSlowMovers(range: Range, threshold: number) {
@@ -393,4 +438,343 @@ export async function efdCsv(range: Range): Promise<string> {
   });
 
   return [header, ...lines].join('\n');
+}
+
+export interface ProductProfitRow {
+  productId: string | null;
+  productName: string;
+  qtyBase: number;
+  revenue: number;
+  cogs: number;
+  profit: number;
+  saleCount: number;
+}
+
+export async function getProductProfit(range: Range, limit = 100): Promise<ProductProfitRow[]> {
+  const query = db('sale_items as si').join('sales as s', 's.id', 'si.sale_id');
+  completedSales(query);
+  query.whereBetween('s.sold_at', [range.from, range.to]);
+  const rows = (await query
+    .groupBy('si.product_id', 'si.product_name')
+    .select(
+      'si.product_id',
+      db.raw('MAX(si.product_name) as product_name'),
+      db.raw('COALESCE(SUM(si.qty_base), 0)::bigint as qty_base'),
+      db.raw('COALESCE(SUM(si.line_total), 0)::bigint as revenue'),
+      db.raw('COALESCE(SUM(si.qty_base * si.cost_per_base), 0)::bigint as cogs'),
+      db.raw('COUNT(DISTINCT si.sale_id)::int as sale_count')
+    )) as Record<string, unknown>[];
+
+  const groups = new Map<string, ProductProfitRow>();
+  for (const row of rows) {
+    const key = (row.product_id as string | null) ?? `name:${String(row.product_name ?? '')}`;
+    groups.set(key, {
+      productId: (row.product_id as string | null) ?? null,
+      productName: String(row.product_name ?? ''),
+      qtyBase: Number(row.qty_base ?? 0),
+      revenue: Number(row.revenue ?? 0),
+      cogs: Number(row.cogs ?? 0),
+      profit: 0,
+      saleCount: Number(row.sale_count ?? 0)
+    });
+  }
+
+  const returns = (await db('sale_returns')
+    .whereBetween('created_at', [range.from, range.to])
+    .groupBy('product_id', 'product_name')
+    .select(
+      'product_id',
+      db.raw('MAX(product_name) as product_name'),
+      db.raw('COALESCE(SUM(qty_base), 0)::bigint as qty_base'),
+      db.raw('COALESCE(SUM(refund_amount), 0)::bigint as revenue'),
+      db.raw('COALESCE(SUM(CASE WHEN restocked THEN qty_base * cost_per_base ELSE 0 END), 0)::bigint as cogs')
+    )) as Record<string, unknown>[];
+
+  for (const row of returns) {
+    const productId = (row.product_id as string | null) ?? null;
+    const productName = String(row.product_name ?? '');
+    const key = productId ?? `name:${productName}`;
+    const group = groups.get(key) ?? {
+      productId,
+      productName,
+      qtyBase: 0,
+      revenue: 0,
+      cogs: 0,
+      profit: 0,
+      saleCount: 0
+    };
+    group.qtyBase -= Number(row.qty_base ?? 0);
+    group.revenue -= Number(row.revenue ?? 0);
+    group.cogs -= Number(row.cogs ?? 0);
+    groups.set(key, group);
+  }
+
+  return [...groups.values()]
+    .map((row) => ({
+      ...row,
+      cogs: Math.max(0, row.cogs),
+      profit: row.revenue - Math.max(0, row.cogs)
+    }))
+    .sort((a, b) => b.profit - a.profit)
+    .slice(0, limit);
+}
+
+export async function getStockValuation() {
+  const stockSub = db('stock_movements')
+    .select('product_id')
+    .sum({ stock_base: 'qty_base' })
+    .groupBy('product_id')
+    .as('sm');
+  const rows = (await db('products as p')
+    .leftJoin('units as u', 'u.id', 'p.base_unit_id')
+    .leftJoin('categories as c', 'c.id', 'p.category_id')
+    .leftJoin(stockSub, 'sm.product_id', 'p.id')
+    .whereNull('p.deleted_at')
+    .where('p.is_active', true)
+    .select(
+      'p.id',
+      'p.name',
+      'p.sku',
+      'p.segment',
+      'p.variant',
+      'p.cost_per_base',
+      'p.price_per_base',
+      'p.reorder_level_base',
+      db.raw('u.symbol as base_unit_symbol'),
+      db.raw('c.name as category_name'),
+      db.raw('COALESCE(sm.stock_base, 0)::bigint as stock_base')
+    )
+    .orderBy('p.name')) as Record<string, unknown>[];
+
+  const products = rows.map((row) => {
+    const stock = Number(row.stock_base ?? 0);
+    const cost = Number(row.cost_per_base ?? 0);
+    const price = Number(row.price_per_base ?? 0);
+    return {
+      ...camelize<Record<string, unknown>>(row),
+      stockBase: stock,
+      stockValue: Math.max(0, stock) * cost,
+      retailValue: Math.max(0, stock) * price,
+      potentialProfit: Math.max(0, stock) * Math.max(0, price - cost)
+    };
+  });
+
+  const totals = products.reduce(
+    (sum, product) => ({
+      products: sum.products + 1,
+      stockValue: sum.stockValue + Number(product.stockValue),
+      retailValue: sum.retailValue + Number(product.retailValue),
+      potentialProfit: sum.potentialProfit + Number(product.potentialProfit)
+    }),
+    { products: 0, stockValue: 0, retailValue: 0, potentialProfit: 0 }
+  );
+
+  return { generatedAt: new Date().toISOString(), totals, products };
+}
+
+export async function getPurchaseReport(range: Range) {
+  const rows = (await db('purchases as p')
+    .leftJoin('suppliers as s', 's.id', 'p.supplier_id')
+    .where('p.status', 'received')
+    .whereBetween('p.purchased_at', [range.from, range.to])
+    .select(
+      'p.id',
+      'p.total_cost',
+      'p.transport_cost',
+      'p.loading_cost',
+      'p.other_cost',
+      'p.extra_cost_total',
+      'p.purchased_at',
+      'p.reference',
+      's.name as supplier_name'
+    )
+    .orderBy('p.purchased_at', 'desc')) as Record<string, unknown>[];
+
+  const summary = rows.reduce<{
+    purchaseCount: number;
+    goodsCost: number;
+    transportCost: number;
+    loadingCost: number;
+    otherCost: number;
+    extraCostTotal: number;
+  }>(
+    (sum, row) => ({
+      purchaseCount: sum.purchaseCount + 1,
+      goodsCost: sum.goodsCost + Number(row.total_cost ?? 0),
+      transportCost: sum.transportCost + Number(row.transport_cost ?? 0),
+      loadingCost: sum.loadingCost + Number(row.loading_cost ?? 0),
+      otherCost: sum.otherCost + Number(row.other_cost ?? 0),
+      extraCostTotal: sum.extraCostTotal + Number(row.extra_cost_total ?? 0)
+    }),
+    {
+      purchaseCount: 0,
+      goodsCost: 0,
+      transportCost: 0,
+      loadingCost: 0,
+      otherCost: 0,
+      extraCostTotal: 0
+    }
+  );
+
+  const returnRow = (await db('purchase_returns')
+    .whereBetween('created_at', [range.from, range.to])
+    .select(
+      db.raw('COUNT(*)::int as count'),
+      db.raw('COALESCE(SUM(credit_amount), 0)::bigint as total')
+    )
+    .first()) as { count: number; total: string | number } | undefined;
+  const returnsCount = Number(returnRow?.count ?? 0);
+  const returnsTotal = Number(returnRow?.total ?? 0);
+
+  const bySupplier = new Map<string, { supplier: string; purchases: number; landedCost: number }>();
+  for (const row of rows) {
+    const key = (row.supplier_name as string) ?? 'No supplier';
+    const group = bySupplier.get(key) ?? { supplier: key, purchases: 0, landedCost: 0 };
+    group.purchases += 1;
+    group.landedCost += Number(row.total_cost ?? 0) + Number(row.extra_cost_total ?? 0);
+    bySupplier.set(key, group);
+  }
+
+  return {
+    from: range.from.toISOString(),
+    to: range.to.toISOString(),
+    ...summary,
+    landedCost: summary.goodsCost + summary.extraCostTotal,
+    returnsCount,
+    returnsTotal,
+    netLandedCost: summary.goodsCost + summary.extraCostTotal - returnsTotal,
+    bySupplier: [...bySupplier.values()].sort((a, b) => b.landedCost - a.landedCost)
+  };
+}
+
+export async function getLossReport(range: Range) {
+  const rows = (await db('stock_movements as m')
+    .leftJoin('products as p', 'p.id', 'm.product_id')
+    .where('m.movement_type', 'adjustment')
+    .where('m.qty_base', '<', 0)
+    .whereBetween('m.created_at', [range.from, range.to])
+    .groupBy('m.reason')
+    .select(
+      'm.reason',
+      'm.reason as reason_key',
+      db.raw('COUNT(*)::int as count'),
+      db.raw('COALESCE(SUM(ABS(m.qty_base)), 0)::bigint as qty_base'),
+      db.raw('COALESCE(SUM(ABS(m.qty_base) * COALESCE(m.unit_cost, 0)), 0)::bigint as value')
+    )) as Array<{ reason: string | null; count: number; qty_base: number; value: number }>;
+
+  const byReason = rows.map((row) => ({
+    reason: row.reason ?? 'other',
+    count: Number(row.count),
+    qtyBase: Number(row.qty_base),
+    value: Number(row.value)
+  }));
+  const totalLossValue = byReason.reduce((sum, row) => sum + row.value, 0);
+
+  const voidRow = (await db('sales')
+    .where('status', 'voided')
+    .whereBetween('sold_at', [range.from, range.to])
+    .select(db.raw('COUNT(*)::int as count'), db.raw('COALESCE(SUM(total), 0)::bigint as total'))
+    .first()) as { count: number; total: string | number } | undefined;
+
+  return {
+    from: range.from.toISOString(),
+    to: range.to.toISOString(),
+    totalLossValue,
+    byReason,
+    voidedSales: {
+      count: Number(voidRow?.count ?? 0),
+      total: Number(voidRow?.total ?? 0)
+    }
+  };
+}
+
+
+const ACCOUNT_KEYS = ['cash', 'mpesa', 'tigopesa', 'airtel', 'bank'] as const;
+
+const ACCOUNT_LABELS: Record<(typeof ACCOUNT_KEYS)[number], string> = {
+  cash: 'Cash',
+  mpesa: 'M-Pesa',
+  tigopesa: 'Tigo Pesa',
+  airtel: 'Airtel Money',
+  bank: 'Bank'
+};
+
+export async function getAccountBalances() {
+  const inflowRows = (await db('payments as p')
+    .join('sales as s', 's.id', 'p.sale_id')
+    .where('s.status', 'completed')
+    .where('p.is_reversed', false)
+    .whereIn('p.tender', ACCOUNT_KEYS as unknown as string[])
+    .groupBy('p.tender')
+    .select('p.tender')
+    .sum({ amount: 'p.amount' })) as Array<{ tender: string; amount: string | number }>;
+
+  const expenseRows = (await db('expenses')
+    .whereNull('deleted_at')
+    .whereIn('paid_via', ACCOUNT_KEYS as unknown as string[])
+    .groupBy('paid_via')
+    .select('paid_via')
+    .sum({ amount: 'amount' })) as Array<{ paid_via: string; amount: string | number }>;
+
+  const purchaseRows = (await db('purchases')
+    .where('status', 'received')
+    .whereNotNull('paid_via')
+    .whereIn('paid_via', ACCOUNT_KEYS as unknown as string[])
+    .where('amount_paid', '>', 0)
+    .groupBy('paid_via')
+    .select('paid_via')
+    .sum({ amount: 'amount_paid' })) as Array<{ paid_via: string; amount: string | number }>;
+
+  const refundRows = (await db('sale_returns')
+    .groupBy('refund_via')
+    .select('refund_via')
+    .sum({ amount: 'refund_amount' })) as Array<{ refund_via: string; amount: string | number }>;
+
+  const creditRow = (await db('payments as p')
+    .join('sales as s', 's.id', 'p.sale_id')
+    .where('s.status', 'completed')
+    .where('p.is_reversed', false)
+    .where('p.tender', 'credit')
+    .sum({ amount: 'p.amount' })
+    .first()) as { amount: string | number | null } | undefined;
+
+  const inflowBy = new Map(inflowRows.map((row) => [row.tender, Number(row.amount ?? 0)]));
+  const expenseBy = new Map(expenseRows.map((row) => [row.paid_via, Number(row.amount ?? 0)]));
+  const purchaseBy = new Map(purchaseRows.map((row) => [row.paid_via, Number(row.amount ?? 0)]));
+  const refundBy = new Map(refundRows.map((row) => [row.refund_via, Number(row.amount ?? 0)]));
+
+  const accounts = ACCOUNT_KEYS.map((account) => {
+    const inflows = inflowBy.get(account) ?? 0;
+    const expenseOutflows = expenseBy.get(account) ?? 0;
+    const purchaseOutflows = purchaseBy.get(account) ?? 0;
+    const refundOutflows = refundBy.get(account) ?? 0;
+    const outflows = expenseOutflows + purchaseOutflows + refundOutflows;
+    return {
+      account,
+      label: ACCOUNT_LABELS[account],
+      inflows,
+      outflows,
+      expenseOutflows,
+      purchaseOutflows,
+      refundOutflows,
+      net: inflows - outflows
+    };
+  });
+
+  const totals = accounts.reduce(
+    (sum, row) => ({
+      inflows: sum.inflows + row.inflows,
+      outflows: sum.outflows + row.outflows,
+      net: sum.net + row.net
+    }),
+    { inflows: 0, outflows: 0, net: 0 }
+  );
+
+  return {
+    generatedAt: new Date().toISOString(),
+    accounts,
+    totals,
+    receivables: Number(creditRow?.amount ?? 0),
+    note: 'Balances track cash movement (sales inflows minus expenses and paid purchases). They are separate from profit.'
+  };
 }

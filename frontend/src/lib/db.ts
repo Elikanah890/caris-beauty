@@ -12,9 +12,13 @@ import type {
   Product,
   ProductUnit,
   Purchase,
+  PurchaseBatch,
   PurchaseItem,
+  PurchaseReturn,
   Sale,
+  SaleBatchAllocation,
   SaleItem,
+  SaleReturn,
   StockMovement,
   Supplier,
   SyncQueueItem,
@@ -34,7 +38,11 @@ export class DukaDB extends Dexie {
   suppliers!: Table<Supplier, string>;
   purchases!: Table<Purchase, string>;
   purchase_items!: Table<PurchaseItem, string>;
+  purchase_batches!: Table<PurchaseBatch, string>;
+  purchase_returns!: Table<PurchaseReturn, string>;
   sales!: Table<Sale, string>;
+  sale_returns!: Table<SaleReturn, string>;
+  sale_batch_allocations!: Table<SaleBatchAllocation, string>;
   sale_items!: Table<SaleItem, string>;
   payments!: Table<Payment, string>;
   stock_movements!: Table<StockMovement, string>;
@@ -71,6 +79,12 @@ export class DukaDB extends Dexie {
     this.version(2).stores({
       localAuth: null,
       offline_credentials: 'email, updatedAt'
+    });
+    this.version(3).stores({
+      purchase_batches: 'id, productId, purchaseId, purchasedAt, createdAt',
+      purchase_returns: 'id, purchaseId, productId, createdAt',
+      sale_returns: 'id, saleId, productId, createdAt',
+      sale_batch_allocations: 'id, saleId, batchId, productId, createdAt'
     });
   }
 }

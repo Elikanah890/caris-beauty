@@ -17,7 +17,8 @@ const updateSchema = z.object({
   efdDeviceId: z.string().max(60).nullable().optional(),
   phone: z.string().max(20).nullable().optional(),
   address: z.string().max(200).nullable().optional(),
-  receiptFooter: z.string().max(160).nullable().optional()
+  receiptFooter: z.string().max(160).nullable().optional(),
+  alertWhatsappNumber: z.string().max(30).nullable().optional()
 });
 
 businessRouter.get(
@@ -51,7 +52,8 @@ businessRouter.patch(
       efdDeviceId: 'efd_device_id',
       phone: 'phone',
       address: 'address',
-      receiptFooter: 'receipt_footer'
+      receiptFooter: 'receipt_footer',
+      alertWhatsappNumber: 'alert_whatsapp_number'
     };
     for (const [key, column] of Object.entries(map)) {
       if (body[key as keyof typeof body] !== undefined) {

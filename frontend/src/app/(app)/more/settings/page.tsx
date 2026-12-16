@@ -27,6 +27,7 @@ import { Badge } from '@/components/ui/badge';
 import { Card, CardContent, CardHeader, CardTitle } from '@/components/ui/card';
 import { Dialog } from '@/components/ui/dialog';
 import { PermissionGate } from '@/components/permission-gate';
+import { AiSettingsCard } from '@/components/settings/ai-settings-card';
 import { toast } from '@/components/ui/toast';
 import { useAuthStore } from '@/store/auth-store';
 import { db } from '@/lib/db';
@@ -44,7 +45,8 @@ const schema = z.object({
   efdDeviceId: z.string().optional(),
   phone: z.string().optional(),
   address: z.string().optional(),
-  receiptFooter: z.string().optional()
+  receiptFooter: z.string().optional(),
+  alertWhatsappNumber: z.string().optional()
 });
 
 type FormValues = z.infer<typeof schema>;
@@ -108,7 +110,8 @@ function SettingsContent() {
       efdDeviceId: '',
       phone: '',
       address: '',
-      receiptFooter: 'Asante kwa kununua!'
+      receiptFooter: 'Asante kwa kununua!',
+      alertWhatsappNumber: ''
     }
   });
 
@@ -121,7 +124,8 @@ function SettingsContent() {
       efdDeviceId: business.efdDeviceId ?? '',
       phone: business.phone ?? '',
       address: business.address ?? '',
-      receiptFooter: business.receiptFooter ?? 'Asante kwa kununua!'
+      receiptFooter: business.receiptFooter ?? 'Asante kwa kununua!',
+      alertWhatsappNumber: business.alertWhatsappNumber ?? ''
     });
   }, [business, reset]);
 
@@ -141,7 +145,8 @@ function SettingsContent() {
           efdDeviceId: values.efdDeviceId || null,
           phone: values.phone || null,
           address: values.address || null,
-          receiptFooter: values.receiptFooter || null
+          receiptFooter: values.receiptFooter || null,
+          alertWhatsappNumber: values.alertWhatsappNumber || null
         }
       });
       await db.business.put(res.business);
@@ -342,6 +347,17 @@ function SettingsContent() {
                   <Label htmlFor="biz-phone">{t.settings.phone}</Label>
                   <Input id="biz-phone" placeholder="+255..." {...register('phone')} />
                 </div>
+                <div>
+                  <Label htmlFor="biz-alert-wa">Alert WhatsApp number (optional)</Label>
+                  <Input
+                    id="biz-alert-wa"
+                    placeholder="+2557xx xxx xxx"
+                    {...register('alertWhatsappNumber')}
+                  />
+                  <p className="mt-1 text-[10px] text-muted">
+                    Used for one-click WhatsApp alert summaries to the owner.
+                  </p>
+                </div>
                 <div className="sm:col-span-2">
                   <Label htmlFor="biz-address">{t.settings.address}</Label>
                   <Input id="biz-address" {...register('address')} />
@@ -538,6 +554,10 @@ function SettingsContent() {
             </CardContent>
           </Card>
         </div>
+      </div>
+
+      <div className="mt-4">
+        <AiSettingsCard />
       </div>
 
       <Dialog

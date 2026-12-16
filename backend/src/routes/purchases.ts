@@ -5,7 +5,8 @@ import type { Request, Response } from 'express';
 import { asyncHandler } from '../lib/errors';
 import { authRequired, requirePermission } from '../middleware/auth';
 import { validateBody, validateQuery } from '../middleware/validate';
-import { createPurchase, getPurchaseDetail } from '../services/purchases';
+import { createPurchase, getPurchaseDetail, voidPurchase } from '../services/purchases';
+import { createPurchaseReturn } from '../services/returns';
 import { camelize } from '../lib/case';
 
 export const purchasesRouter = Router();
@@ -27,6 +28,11 @@ const createSchema = z.object({
   reference: z.string().max(80).nullable().optional(),
   notes: z.string().max(500).nullable().optional(),
   purchasedAt: z.string().optional(),
+  transportCost: z.coerce.number().int().min(0).optional(),
+  loadingCost: z.coerce.number().int().min(0).optional(),
+  otherCost: z.coerce.number().int().min(0).optional(),
+  paidVia: z.enum(['cash', 'mpesa', 'tigopesa', 'airtel', 'bank']).nullable().optional(),
+  amountPaid: z.coerce.number().int().min(0).optional(),
   items: z.array(purchaseItemSchema).min(1)
 });
 
@@ -65,6 +71,7 @@ purchasesRouter.get(
     res.json({
       purchases: purchases.map((p) => ({
         ...(camelize(p) as Record<string, unknown>),
+        landedCost: Number(p.total_cost ?? 0) + Number(p.extra_cost_total ?? 0),
         items: (byPurchase.get(p.id as string) ?? []).map((item) => {
           const mapped = camelize<Record<string, unknown>>(item);
           mapped.qty = Number(mapped.qty);
@@ -98,5 +105,37 @@ purchasesRouter.post(
       })
     );
     res.status(201).json({ purchase, items: purchase.items });
+  })
+);
+
+purchasesRouter.post(
+  '/:id/void',
+  authRequired,
+  requirePermission('stock.receive'),
+  asyncHandler(async (req: Request, res: Response) => {
+    const purchase = await db.transaction((trx) =>
+      voidPurchase(trx, req.auth!.user, req.params.id as string)
+    );
+    res.json({ purchase });
+  })
+);
+
+const purchaseReturnSchema = z.object({
+  purchaseItemId: z.string().uuid(),
+  qtyBase: z.coerce.number().int().positive(),
+  reason: z.string().max(300).nullable().optional()
+});
+
+purchasesRouter.post(
+  '/:id/returns',
+  authRequired,
+  requirePermission('stock.receive'),
+  validateBody(purchaseReturnSchema),
+  asyncHandler(async (req: Request, res: Response) => {
+    const body = req.body as z.infer<typeof purchaseReturnSchema>;
+    const record = await db.transaction((trx) =>
+      createPurchaseReturn(trx, req.auth!.user, req.params.id as string, body)
+    );
+    res.status(201).json({ return: record });
   })
 );

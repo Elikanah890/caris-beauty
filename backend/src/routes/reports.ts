@@ -13,9 +13,15 @@ import {
   getStaffPerformance,
   getSummary,
   getTopProducts,
+  getProductProfit,
+  getStockValuation,
+  getPurchaseReport,
+  getLossReport,
+  getAccountBalances,
   resolveRange
 } from '../services/reports';
 import type { Period } from '../lib/time';
+import { getFinanceHealth } from '../services/financeHealth';
 
 export const reportsRouter = Router();
 
@@ -61,6 +67,48 @@ reportsRouter.get(
   asyncHandler(async (req: Request, res: Response) => {
     const q = req.query as unknown as z.infer<typeof topQuery>;
     res.json({ products: await getTopProducts(rangeFrom(q), q.limit, q.by) });
+  })
+);
+
+reportsRouter.get(
+  '/product-profit',
+  authRequired,
+  requirePermission('reports.view'),
+  validateQuery(periodQuery),
+  asyncHandler(async (req: Request, res: Response) => {
+    const q = req.query as unknown as z.infer<typeof periodQuery>;
+    res.json({ products: await getProductProfit(rangeFrom(q)) });
+  })
+);
+
+reportsRouter.get(
+  '/stock-valuation',
+  authRequired,
+  requirePermission('reports.view'),
+  asyncHandler(async (_req: Request, res: Response) => {
+    res.json(await getStockValuation());
+  })
+);
+
+reportsRouter.get(
+  '/purchases',
+  authRequired,
+  requirePermission('reports.view'),
+  validateQuery(periodQuery),
+  asyncHandler(async (req: Request, res: Response) => {
+    const q = req.query as unknown as z.infer<typeof periodQuery>;
+    res.json({ purchases: await getPurchaseReport(rangeFrom(q)) });
+  })
+);
+
+reportsRouter.get(
+  '/losses',
+  authRequired,
+  requirePermission('reports.view'),
+  validateQuery(periodQuery),
+  asyncHandler(async (req: Request, res: Response) => {
+    const q = req.query as unknown as z.infer<typeof periodQuery>;
+    res.json({ losses: await getLossReport(rangeFrom(q)) });
   })
 );
 
@@ -134,5 +182,23 @@ reportsRouter.get(
       `attachment; filename="duka-efd-${new Date().toISOString().slice(0, 10)}.csv"`
     );
     res.send(csv);
+  })
+);
+
+reportsRouter.get(
+  '/balances',
+  authRequired,
+  requirePermission('reports.view'),
+  asyncHandler(async (_req: Request, res: Response) => {
+    res.json(await getAccountBalances());
+  })
+);
+
+reportsRouter.get(
+  '/health',
+  authRequired,
+  requirePermission('reports.view'),
+  asyncHandler(async (_req: Request, res: Response) => {
+    res.json(await getFinanceHealth());
   })
 );

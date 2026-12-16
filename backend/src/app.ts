@@ -24,6 +24,8 @@ import { customersRouter, suppliersRouter } from './routes/customers';
 import { businessRouter } from './routes/business';
 import { publicRouter } from './routes/public';
 import { assistantRouter } from './routes/assistant';
+import { monitoringRouter } from './routes/monitoring';
+import { aiRouter } from './routes/ai';
 
 export function createApp() {
   const app = express();
@@ -135,6 +137,8 @@ export function createApp() {
   api.use('/business', businessRouter);
   api.use('/public', publicRouter);
   api.use('/assistant', assistantRouter);
+  api.use('/monitoring', monitoringRouter);
+  api.use('/ai', aiRouter);
 
   app.use('/api/v1', api);
   app.use(notFoundHandler);

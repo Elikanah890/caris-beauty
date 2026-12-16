@@ -35,6 +35,17 @@ export function formatTime(value: string | Date | null | undefined): string {
   return formatDate(value, { hour: '2-digit', minute: '2-digit', hour12: false });
 }
 
+
+export function formatTanzaniaTime(value: Date): string {
+  return new Intl.DateTimeFormat('en-GB', {
+    timeZone: 'Africa/Dar_es_Salaam',
+    hour: '2-digit',
+    minute: '2-digit',
+    second: '2-digit',
+    hourCycle: 'h23'
+  }).format(value);
+}
+
 export function formatDateTime(value: string | Date | null | undefined): string {
   if (!value) return '—';
   return `${formatDate(value)} · ${formatTime(value)}`;

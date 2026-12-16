@@ -31,6 +31,8 @@ const PRODUCT_FIELDS = [
   'sku',
   'barcode',
   'categoryId',
+  'segment',
+  'variant',
   'baseUnitId',
   'costPerBase',
   'pricePerBase',
@@ -521,6 +523,11 @@ async function processRow(trx: Db, user: AuthUser, row: SyncRow): Promise<void> 
         notes: (payload.notes as string | null | undefined) ?? null,
         purchasedAt: payload.purchasedAt as string | undefined,
         deviceId,
+        transportCost: payload.transportCost === undefined ? undefined : Number(payload.transportCost),
+        loadingCost: payload.loadingCost === undefined ? undefined : Number(payload.loadingCost),
+        otherCost: payload.otherCost === undefined ? undefined : Number(payload.otherCost),
+        paidVia: (payload.paidVia as string | null | undefined) ?? undefined,
+        amountPaid: payload.amountPaid === undefined ? undefined : Number(payload.amountPaid),
         items: (payload.items as Array<Record<string, unknown>>).map((item) => ({
           id: item.id as string | undefined,
           productId: item.productId as string,
@@ -554,6 +561,9 @@ async function processRow(trx: Db, user: AuthUser, row: SyncRow): Promise<void> 
           'factor',
           'costPerBase',
           'lineTotal',
+          'allocatedExtraCost',
+          'actualCostPerBase',
+          'actualLineTotal',
           'createdAt'
         ])
       ) as Record<string, unknown>;
@@ -669,8 +679,12 @@ const PULL_TABLES: Array<{
   { name: 'suppliers', timestamp: 'updated_at' },
   { name: 'purchases', timestamp: 'updated_at' },
   { name: 'purchase_items', timestamp: 'created_at' },
+  { name: 'purchase_returns', timestamp: 'created_at' },
+  { name: 'purchase_batches', timestamp: 'updated_at' },
   { name: 'sales', timestamp: 'updated_at' },
   { name: 'sale_items', timestamp: 'created_at' },
+  { name: 'sale_returns', timestamp: 'created_at' },
+  { name: 'sale_batch_allocations', timestamp: 'created_at' },
   { name: 'payments', timestamp: 'updated_at' },
   { name: 'stock_movements', timestamp: 'created_at' },
   { name: 'expenses', timestamp: 'updated_at' },

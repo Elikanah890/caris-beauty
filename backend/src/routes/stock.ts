@@ -26,7 +26,7 @@ const movementsQuery = z.object({
   from: z.string().optional(),
   to: z.string().optional(),
   type: z
-    .enum(['purchase', 'sale', 'adjustment', 'return', 'sale_void', 'opening'])
+    .enum(['purchase', 'sale', 'adjustment', 'return', 'sale_void', 'opening', 'purchase_void', 'sale_return', 'purchase_return'])
     .optional()
 });
 

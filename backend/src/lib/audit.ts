@@ -22,13 +22,14 @@ export async function writeAudit(
 
 /** Audit an event that is not tied to an authenticated user (e.g. rate limits). */
 export async function writeAuditStandalone(input: {
+  userId?: string | null;
   action: string;
   entity?: string;
   entityId?: string | null;
   details?: Record<string, unknown>;
 }): Promise<void> {
   await db('audit_log').insert({
-    user_id: null,
+    user_id: input.userId ?? null,
     action: input.action,
     entity: input.entity ?? 'system',
     entity_id: input.entityId ?? null,

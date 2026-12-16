@@ -9,6 +9,7 @@ import { validateBody, validateQuery } from '../middleware/validate';
 import { getProduct, getStock } from '../services/stock';
 import { createPurchase } from '../services/purchases';
 import { listProductPriceHistory, recordPriceHistory } from '../services/pricing';
+import { listProductBatches } from '../services/batches';
 import type { Request, Response } from 'express';
 
 export const productsRouter = Router();
@@ -25,6 +26,8 @@ const productSchema = z.object({
   sku: z.string().max(80).nullable().optional(),
   barcode: z.string().max(80).nullable().optional(),
   categoryId: z.string().uuid().nullable().optional(),
+  segment: z.string().max(80).nullable().optional(),
+  variant: z.string().max(120).nullable().optional(),
   baseUnitId: z.string().uuid(),
   costPerBase: z.coerce.number().int().min(0),
   pricePerBase: z.coerce.number().int().min(0),
@@ -275,6 +278,8 @@ productsRouter.post(
           sku: body.sku ?? null,
           barcode: body.barcode ?? null,
           category_id: body.categoryId ?? null,
+          segment: body.segment ?? null,
+          variant: body.variant ?? null,
           base_unit_id: body.baseUnitId,
           cost_per_base: body.costPerBase,
           price_per_base: body.pricePerBase,
@@ -364,6 +369,8 @@ productsRouter.post(
           sku: input.sku ?? null,
           barcode: input.barcode ?? null,
           category_id: input.categoryId ?? null,
+          segment: input.segment ?? null,
+          variant: input.variant ?? null,
           base_unit_id: input.baseUnitId,
           cost_per_base: initialStock.costPerBase,
           price_per_base: input.pricePerBase,
@@ -430,6 +437,16 @@ productsRouter.post(
       purchase: result.purchase,
       supplier: supplierRow ? camelize(supplierRow) : null
     });
+  })
+);
+
+productsRouter.get(
+  '/:id/batches',
+  authRequired,
+  requirePermission('stock.view'),
+  asyncHandler(async (req: Request, res: Response) => {
+    await getProduct(db, req.params.id as string);
+    res.json({ batches: await listProductBatches(db, req.params.id as string) });
   })
 );
 
@@ -583,6 +600,8 @@ productsRouter.patch(
         sku: 'sku',
         barcode: 'barcode',
         categoryId: 'category_id',
+        segment: 'segment',
+        variant: 'variant',
         baseUnitId: 'base_unit_id',
         costPerBase: 'cost_per_base',
         pricePerBase: 'price_per_base',

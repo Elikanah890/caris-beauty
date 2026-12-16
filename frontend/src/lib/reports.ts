@@ -7,8 +7,11 @@ import type {
   Period,
   Product,
   Purchase,
+  PurchaseItem,
+  PurchaseReturn,
   Sale,
   SaleItem,
+  SaleReturn,
   StockMovement,
   User
 } from './types';
@@ -26,6 +29,9 @@ export interface ReportSnapshot {
   customers: Customer[];
   categories: Category[];
   purchases?: Purchase[];
+  purchaseItems?: PurchaseItem[];
+  saleReturns?: SaleReturn[];
+  purchaseReturns?: PurchaseReturn[];
 }
 
 export interface DateRange {
@@ -108,18 +114,46 @@ export function summary(snapshot: ReportSnapshot, range: DateRange) {
       (tenderBreakdown[payment.tender] ?? 0) + Number(payment.amount);
   }
 
-  const grossProfit = revenue - cogs;
+  const inventoryLosses = snapshot.movements
+    .filter(
+      (movement) =>
+        movement.movementType === 'adjustment' &&
+        Number(movement.qtyBase) < 0 &&
+        inRange(movement.createdAt, range)
+    )
+    .reduce(
+      (sum, movement) =>
+        sum + Math.abs(Number(movement.qtyBase)) * Number(movement.unitCost ?? 0),
+      0
+    );
+
+  const returnRows = (snapshot.saleReturns ?? []).filter((row) => inRange(row.createdAt, range));
+  const returnsTotal = returnRows.reduce((sum, row) => sum + Number(row.refundAmount ?? 0), 0);
+  const returnsCogsReversed = returnRows.reduce(
+    (sum, row) =>
+      sum + (row.restocked ? Number(row.qtyBase ?? 0) * Number(row.costPerBase ?? 0) : 0),
+    0
+  );
+  const grossSales = revenue;
+  const netSales = grossSales - returnsTotal;
+  const netCogs = Math.max(0, cogs - returnsCogsReversed);
+  const grossProfit = netSales - netCogs;
   return {
     from: range.from.toISOString(),
     to: range.to.toISOString(),
-    sales: revenue,
+    sales: netSales,
+    grossSales,
+    returnsCount: returnRows.length,
+    returnsTotal,
+    returnsCogsReversed,
     subtotal,
     discount,
-    cogs,
+    cogs: netCogs,
     grossProfit,
     expenses,
+    inventoryLosses,
     expenseCount: expenseRows.length,
-    netProfit: grossProfit - expenses,
+    netProfit: grossProfit - expenses - inventoryLosses,
     saleCount: sales.length,
     averageSale: sales.length > 0 ? Math.round(revenue / sales.length) : 0,
     tenderBreakdown
@@ -127,11 +161,16 @@ export function summary(snapshot: ReportSnapshot, range: DateRange) {
 }
 
 export interface ProfitLoss {
+  subtotal: number;
+  discount: number;
+  grossSales: number;
+  returnsTotal: number;
   revenue: number;
   cogs: number;
   grossProfit: number;
   expensesTotal: number;
   expensesByCategory: Record<string, number>;
+  inventoryLosses: number;
   netProfit: number;
   profitMargin: number;
 }
@@ -152,11 +191,16 @@ export function profitLoss(snapshot: ReportSnapshot, range: DateRange): ProfitLo
   }
 
   return {
+    subtotal: totals.subtotal,
+    discount: totals.discount,
+    grossSales: totals.grossSales,
+    returnsTotal: totals.returnsTotal,
     revenue: totals.sales,
     cogs: totals.cogs,
     grossProfit: totals.grossProfit,
     expensesTotal: totals.expenses,
     expensesByCategory,
+    inventoryLosses: totals.inventoryLosses,
     netProfit: totals.netProfit,
     profitMargin:
       totals.sales > 0 ? Math.round((totals.netProfit / totals.sales) * 100) : 0
@@ -191,7 +235,20 @@ export function topProducts(
     groups.set(item.productId, group);
   }
 
+  for (const row of snapshot.saleReturns ?? []) {
+    if (!inRange(row.createdAt, range) || !row.productId) continue;
+    const group = groups.get(row.productId);
+    if (!group) continue;
+    const cogsReversed = row.restocked
+      ? Number(row.qtyBase ?? 0) * Number(row.costPerBase ?? 0)
+      : 0;
+    group.qtyBase -= Number(row.qtyBase ?? 0);
+    group.revenue -= Number(row.refundAmount ?? 0);
+    group.profit -= Number(row.refundAmount ?? 0) - cogsReversed;
+  }
+
   return [...groups.values()]
+    .filter((row) => row.qtyBase > 0 || row.revenue !== 0)
     .sort((a, b) => (by === 'qty' ? b.qtyBase - a.qtyBase : b.revenue - a.revenue))
     .slice(0, limit);
 }
@@ -383,4 +440,253 @@ export function trendSeries(snapshot: ReportSnapshot, period: Period, now = new 
     }
   }
   return buckets;
+}
+
+
+export function productProfit(snapshot: ReportSnapshot, range: DateRange) {
+  const ids = includedSaleIds(snapshot.sales, snapshot.payments, range);
+  const groups = new Map<
+    string,
+    {
+      productId: string;
+      productName: string;
+      qtyBase: number;
+      revenue: number;
+      cogs: number;
+      profit: number;
+      saleCount: number;
+    }
+  >();
+  const saleIdsByProduct = new Map<string, Set<string>>();
+
+  for (const item of snapshot.saleItems) {
+    if (!ids.has(item.saleId) || !item.productId) continue;
+    const group = groups.get(item.productId) ?? {
+      productId: item.productId,
+      productName: item.productName,
+      qtyBase: 0,
+      revenue: 0,
+      cogs: 0,
+      profit: 0,
+      saleCount: 0
+    };
+    group.productName = item.productName;
+    group.qtyBase += Number(item.qtyBase);
+    group.revenue += Number(item.lineTotal);
+    group.cogs += Number(item.qtyBase) * Number(item.costPerBase);
+    group.profit += Number(item.profit);
+    const saleSet = saleIdsByProduct.get(item.productId) ?? new Set<string>();
+    saleSet.add(item.saleId);
+    saleIdsByProduct.set(item.productId, saleSet);
+    group.saleCount = saleSet.size;
+    groups.set(item.productId, group);
+  }
+
+  for (const row of snapshot.saleReturns ?? []) {
+    if (!inRange(row.createdAt, range)) continue;
+    const key = String(row.productId ?? `name:${row.productName ?? 'unknown'}`);
+    const group = groups.get(key) ?? {
+      productId: String(row.productId ?? 'return-only'),
+      productName: String(row.productName ?? 'Unknown product'),
+      qtyBase: 0,
+      revenue: 0,
+      cogs: 0,
+      profit: 0,
+      saleCount: 0
+    };
+    const cogsReversed = row.restocked
+      ? Number(row.qtyBase ?? 0) * Number(row.costPerBase ?? 0)
+      : 0;
+    group.qtyBase -= Number(row.qtyBase ?? 0);
+    group.revenue -= Number(row.refundAmount ?? 0);
+    group.cogs -= cogsReversed;
+    group.profit = group.revenue - Math.max(0, group.cogs);
+    groups.set(key, group);
+  }
+
+  return [...groups.values()]
+    .map((row) => {
+      const cogs = Math.max(0, row.cogs);
+      return { ...row, cogs, profit: row.revenue - cogs };
+    })
+    .sort((a, b) => b.profit - a.profit);
+}
+
+export function stockValuation(snapshot: ReportSnapshot) {
+  const products = snapshot.products
+    .filter((product) => !product.deletedAt && product.isActive)
+    .map((product) => {
+      const stock = stockFor(snapshot.movements, product.id);
+      const cost = Number(product.costPerBase ?? 0);
+      const price = Number(product.pricePerBase ?? 0);
+      return {
+        productId: product.id,
+        name: product.name,
+        sku: product.sku ?? null,
+        categoryName: product.categoryName ?? null,
+        stockBase: stock,
+        costPerBase: cost,
+        pricePerBase: price,
+        stockValue: Math.max(0, stock) * cost,
+        retailValue: Math.max(0, stock) * price,
+        potentialProfit: Math.max(0, stock) * Math.max(0, price - cost)
+      };
+    })
+    .sort((a, b) => b.stockValue - a.stockValue);
+
+  const totals = products.reduce(
+    (sum, product) => ({
+      products: sum.products + 1,
+      stockValue: sum.stockValue + product.stockValue,
+      retailValue: sum.retailValue + product.retailValue,
+      potentialProfit: sum.potentialProfit + product.potentialProfit
+    }),
+    { products: 0, stockValue: 0, retailValue: 0, potentialProfit: 0 }
+  );
+  return { totals, products };
+}
+
+export function purchaseReport(snapshot: ReportSnapshot, range: DateRange) {
+  const purchases = (snapshot.purchases ?? []).filter(
+    (purchase) => purchase.status === 'received' && inRange(purchase.purchasedAt, range)
+  );
+  const totals = purchases.reduce(
+    (sum, purchase) => ({
+      purchaseCount: sum.purchaseCount + 1,
+      goodsCost: sum.goodsCost + Number(purchase.totalCost ?? 0),
+      transportCost: sum.transportCost + Number(purchase.transportCost ?? 0),
+      loadingCost: sum.loadingCost + Number(purchase.loadingCost ?? 0),
+      otherCost: sum.otherCost + Number(purchase.otherCost ?? 0),
+      extraCostTotal: sum.extraCostTotal + Number(purchase.extraCostTotal ?? 0)
+    }),
+    {
+      purchaseCount: 0,
+      goodsCost: 0,
+      transportCost: 0,
+      loadingCost: 0,
+      otherCost: 0,
+      extraCostTotal: 0
+    }
+  );
+  const returns = (snapshot.purchaseReturns ?? []).filter((row) => inRange(row.createdAt, range));
+  const returnsTotal = returns.reduce((sum, row) => sum + Number(row.creditAmount ?? 0), 0);
+  return {
+    ...totals,
+    landedCost: totals.goodsCost + totals.extraCostTotal,
+    returnsCount: returns.length,
+    returnsTotal,
+    netLandedCost: totals.goodsCost + totals.extraCostTotal - returnsTotal,
+    recent: purchases.slice(0, 10)
+  };
+}
+
+export function lossReport(snapshot: ReportSnapshot, range: DateRange) {
+  const groups = new Map<string, { reason: string; count: number; qtyBase: number; value: number }>();
+  for (const movement of snapshot.movements) {
+    if (
+      movement.movementType !== 'adjustment' ||
+      Number(movement.qtyBase) >= 0 ||
+      !inRange(movement.createdAt, range)
+    ) {
+      continue;
+    }
+    const reason = movement.reason ?? 'other';
+    const group = groups.get(reason) ?? { reason, count: 0, qtyBase: 0, value: 0 };
+    group.count += 1;
+    group.qtyBase += Math.abs(Number(movement.qtyBase));
+    group.value += Math.abs(Number(movement.qtyBase)) * Number(movement.unitCost ?? 0);
+    groups.set(reason, group);
+  }
+  const byReason = [...groups.values()];
+  const voided = snapshot.sales.filter(
+    (sale) => sale.status === 'voided' && inRange(sale.soldAt, range)
+  );
+  return {
+    totalLossValue: byReason.reduce((sum, row) => sum + row.value, 0),
+    byReason,
+    voidedSales: {
+      count: voided.length,
+      total: voided.reduce((sum, sale) => sum + Number(sale.total), 0)
+    }
+  };
+}
+
+
+const BALANCE_ACCOUNTS = ['cash', 'mpesa', 'tigopesa', 'airtel', 'bank'] as const;
+
+const BALANCE_LABELS: Record<(typeof BALANCE_ACCOUNTS)[number], string> = {
+  cash: 'Cash',
+  mpesa: 'M-Pesa',
+  tigopesa: 'Tigo Pesa',
+  airtel: 'Airtel Money',
+  bank: 'Bank'
+};
+
+export function accountBalances(snapshot: ReportSnapshot) {
+  const completedSaleIds = new Set(
+    snapshot.sales.filter((sale) => sale.status === 'completed').map((sale) => sale.id)
+  );
+  const inflows = new Map<string, number>();
+  for (const payment of snapshot.payments) {
+    if (payment.isReversed || !completedSaleIds.has(payment.saleId)) continue;
+    inflows.set(payment.tender, (inflows.get(payment.tender) ?? 0) + Number(payment.amount));
+  }
+  const expensesBy = new Map<string, number>();
+  for (const expense of snapshot.expenses) {
+    if (expense.deletedAt) continue;
+    expensesBy.set(
+      expense.paidVia,
+      (expensesBy.get(expense.paidVia) ?? 0) + Number(expense.amount)
+    );
+  }
+  const refundsBy = new Map<string, number>();
+  for (const row of snapshot.saleReturns ?? []) {
+    const via = String(row.refundVia ?? 'cash');
+    refundsBy.set(via, (refundsBy.get(via) ?? 0) + Number(row.refundAmount ?? row.refundTotal ?? 0));
+  }
+  const purchasesBy = new Map<string, number>();
+  for (const purchase of snapshot.purchases ?? []) {
+    if (purchase.status !== 'received' || !purchase.paidVia) continue;
+    if (!BALANCE_ACCOUNTS.includes(purchase.paidVia as (typeof BALANCE_ACCOUNTS)[number])) continue;
+    purchasesBy.set(
+      purchase.paidVia,
+      (purchasesBy.get(purchase.paidVia) ?? 0) + Number(purchase.amountPaid ?? 0)
+    );
+  }
+
+  const accounts = BALANCE_ACCOUNTS.map((account) => {
+    const inflow = inflows.get(account) ?? 0;
+    const expenseOutflow = expensesBy.get(account) ?? 0;
+    const purchaseOutflow = purchasesBy.get(account) ?? 0;
+    const refundOutflow = refundsBy.get(account) ?? 0;
+    const outflows = expenseOutflow + purchaseOutflow + refundOutflow;
+    return {
+      account,
+      label: BALANCE_LABELS[account],
+      inflows: inflow,
+      outflows,
+      expenseOutflows: expenseOutflow,
+      purchaseOutflows: purchaseOutflow,
+      refundOutflows: refundOutflow,
+      net: inflow - outflows
+    };
+  });
+
+  const totals = accounts.reduce(
+    (sum, row) => ({
+      inflows: sum.inflows + row.inflows,
+      outflows: sum.outflows + row.outflows,
+      net: sum.net + row.net
+    }),
+    { inflows: 0, outflows: 0, net: 0 }
+  );
+
+  let receivables = 0;
+  for (const payment of snapshot.payments) {
+    if (!payment.isReversed && payment.tender === 'credit' && completedSaleIds.has(payment.saleId)) {
+      receivables += Number(payment.amount);
+    }
+  }
+
+  return { accounts, totals, receivables };
 }

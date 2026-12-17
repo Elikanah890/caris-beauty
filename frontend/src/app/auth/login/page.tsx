@@ -159,9 +159,18 @@ export default function LoginPage() {
         session = await loginOnline(values.email, values.password);
       } catch (err) {
         if (err instanceof ApiError && err.code === 'OFFLINE') {
-          // navigator.onLine can be true while the server is unreachable.
-          await completeOffline(values);
-          return;
+          // Server unreachable or browser offline — fall back to local credential check.
+          try {
+            await completeOffline(values);
+            return;
+          } catch (offlineErr) {
+            if (offlineErr instanceof ApiError) {
+              setServerError(offlineErr.message);
+            } else {
+              setServerError(t.common.somethingWrong);
+            }
+            return;
+          }
         }
         throw err;
       }

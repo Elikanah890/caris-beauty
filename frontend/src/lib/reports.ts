@@ -6,6 +6,7 @@ import type {
   Payment,
   Period,
   Product,
+  ProductUnit,
   Purchase,
   PurchaseItem,
   PurchaseReturn,
@@ -13,9 +14,13 @@ import type {
   SaleItem,
   SaleReturn,
   StockMovement,
+  Supplier,
+  Unit,
   User
 } from './types';
 import { eatParts, fromEatParts } from './format';
+import { defaultChoice, lineCost, roundTZS, unitChoices } from './pricing';
+import { purchaseMoney, returnsByPurchase } from './purchases';
 
 export interface ReportSnapshot {
   business?: Business;
@@ -32,6 +37,9 @@ export interface ReportSnapshot {
   purchaseItems?: PurchaseItem[];
   saleReturns?: SaleReturn[];
   purchaseReturns?: PurchaseReturn[];
+  suppliers?: Supplier[];
+  units?: Unit[];
+  productUnits?: ProductUnit[];
 }
 
 export interface DateRange {
@@ -96,7 +104,7 @@ export function summary(snapshot: ReportSnapshot, range: DateRange) {
 
   const itemRows = snapshot.saleItems.filter((item) => ids.has(item.saleId));
   const cogs = itemRows.reduce(
-    (sum, item) => sum + Number(item.qtyBase) * Number(item.costPerBase),
+    (sum, item) => sum + lineCost(item.qtyBase, item.costPerBase),
     0
   );
 
@@ -123,7 +131,7 @@ export function summary(snapshot: ReportSnapshot, range: DateRange) {
     )
     .reduce(
       (sum, movement) =>
-        sum + Math.abs(Number(movement.qtyBase)) * Number(movement.unitCost ?? 0),
+        sum + lineCost(Math.abs(Number(movement.qtyBase)), Number(movement.unitCost ?? 0)),
       0
     );
 
@@ -131,7 +139,7 @@ export function summary(snapshot: ReportSnapshot, range: DateRange) {
   const returnsTotal = returnRows.reduce((sum, row) => sum + Number(row.refundAmount ?? 0), 0);
   const returnsCogsReversed = returnRows.reduce(
     (sum, row) =>
-      sum + (row.restocked ? Number(row.qtyBase ?? 0) * Number(row.costPerBase ?? 0) : 0),
+      sum + (row.restocked ? lineCost(row.qtyBase ?? 0, row.costPerBase ?? 0) : 0),
     0
   );
   const grossSales = revenue;
@@ -239,9 +247,7 @@ export function topProducts(
     if (!inRange(row.createdAt, range) || !row.productId) continue;
     const group = groups.get(row.productId);
     if (!group) continue;
-    const cogsReversed = row.restocked
-      ? Number(row.qtyBase ?? 0) * Number(row.costPerBase ?? 0)
-      : 0;
+    const cogsReversed = row.restocked ? lineCost(row.qtyBase ?? 0, row.costPerBase ?? 0) : 0;
     group.qtyBase -= Number(row.qtyBase ?? 0);
     group.revenue -= Number(row.refundAmount ?? 0);
     group.profit -= Number(row.refundAmount ?? 0) - cogsReversed;
@@ -332,7 +338,7 @@ export function shrinkage(snapshot: ReportSnapshot, range: DateRange) {
     const group = groups.get(reason) ?? { reason, count: 0, qtyBase: 0, value: 0 };
     group.count += 1;
     group.qtyBase += Number(movement.qtyBase);
-    group.value += Number(movement.qtyBase) * Number(movement.unitCost ?? 0);
+    group.value += lineCost(movement.qtyBase, movement.unitCost ?? 0);
     groups.set(reason, group);
   }
   return [...groups.values()];
@@ -473,7 +479,7 @@ export function productProfit(snapshot: ReportSnapshot, range: DateRange) {
     group.productName = item.productName;
     group.qtyBase += Number(item.qtyBase);
     group.revenue += Number(item.lineTotal);
-    group.cogs += Number(item.qtyBase) * Number(item.costPerBase);
+    group.cogs += lineCost(item.qtyBase, item.costPerBase);
     group.profit += Number(item.profit);
     const saleSet = saleIdsByProduct.get(item.productId) ?? new Set<string>();
     saleSet.add(item.saleId);
@@ -494,9 +500,7 @@ export function productProfit(snapshot: ReportSnapshot, range: DateRange) {
       profit: 0,
       saleCount: 0
     };
-    const cogsReversed = row.restocked
-      ? Number(row.qtyBase ?? 0) * Number(row.costPerBase ?? 0)
-      : 0;
+    const cogsReversed = row.restocked ? lineCost(row.qtyBase ?? 0, row.costPerBase ?? 0) : 0;
     group.qtyBase -= Number(row.qtyBase ?? 0);
     group.revenue -= Number(row.refundAmount ?? 0);
     group.cogs -= cogsReversed;
@@ -513,23 +517,38 @@ export function productProfit(snapshot: ReportSnapshot, range: DateRange) {
 }
 
 export function stockValuation(snapshot: ReportSnapshot) {
+  const categoryNames = new Map(snapshot.categories.map((category) => [category.id, category.name]));
+  const unitsByProduct = new Map<string, ProductUnit[]>();
+  for (const unit of snapshot.productUnits ?? []) {
+    unitsByProduct.set(unit.productId, [...(unitsByProduct.get(unit.productId) ?? []), unit]);
+  }
   const products = snapshot.products
     .filter((product) => !product.deletedAt && product.isActive)
     .map((product) => {
       const stock = stockFor(snapshot.movements, product.id);
       const cost = Number(product.costPerBase ?? 0);
-      const price = Number(product.pricePerBase ?? 0);
+      // Goods kept in grams are priced per kilogram, so use that price: the
+      // per-gram price is a whole shilling and can be far off.
+      const choices = unitChoices(product, unitsByProduct.get(product.id) ?? [], snapshot.units ?? []);
+      const primary = defaultChoice(choices);
+      const price = primary.pricePerUnit / primary.factor;
+      const onHand = Math.max(0, stock);
       return {
         productId: product.id,
         name: product.name,
+        variant: product.variant ?? null,
         sku: product.sku ?? null,
-        categoryName: product.categoryName ?? null,
+        categoryName:
+          (product.categoryId && categoryNames.get(product.categoryId)) || product.categoryName || null,
         stockBase: stock,
+        stockQty: stock / primary.factor,
+        unitSymbol: primary.unitSymbol,
         costPerBase: cost,
+        costPerUnit: cost * primary.factor,
         pricePerBase: price,
-        stockValue: Math.max(0, stock) * cost,
-        retailValue: Math.max(0, stock) * price,
-        potentialProfit: Math.max(0, stock) * Math.max(0, price - cost)
+        stockValue: lineCost(onHand, cost),
+        retailValue: roundTZS(onHand * price),
+        potentialProfit: roundTZS(onHand * Math.max(0, price - cost))
       };
     })
     .sort((a, b) => b.stockValue - a.stockValue);
@@ -544,6 +563,24 @@ export function stockValuation(snapshot: ReportSnapshot) {
     { products: 0, stockValue: 0, retailValue: 0, potentialProfit: 0 }
   );
   return { totals, products };
+}
+
+export interface SupplierPurchases {
+  supplierId: string | null;
+  supplier: string;
+  purchases: number;
+  landedCost: number;
+  amountPaid: number;
+  outstanding: number;
+  history: Array<{
+    id: string;
+    reference: string | null;
+    purchasedAt: string;
+    total: number;
+    paid: number;
+    outstanding: number;
+    paymentRecorded: boolean;
+  }>;
 }
 
 export function purchaseReport(snapshot: ReportSnapshot, range: DateRange) {
@@ -570,12 +607,53 @@ export function purchaseReport(snapshot: ReportSnapshot, range: DateRange) {
   );
   const returns = (snapshot.purchaseReturns ?? []).filter((row) => inRange(row.createdAt, range));
   const returnsTotal = returns.reduce((sum, row) => sum + Number(row.creditAmount ?? 0), 0);
+  const discount = purchases.reduce((sum, p) => sum + Number(p.discount ?? 0), 0);
+
+  // Synced purchases carry only the supplier id, so names come from the list.
+  const supplierNames = new Map((snapshot.suppliers ?? []).map((row) => [row.id, row.name]));
+  const returned = returnsByPurchase(snapshot.purchaseReturns);
+  const bySupplier = new Map<string, SupplierPurchases>();
+  for (const purchase of [...purchases].sort((x, y) => y.purchasedAt.localeCompare(x.purchasedAt))) {
+    const key = purchase.supplierId ?? 'none';
+    const money = purchaseMoney(purchase, returned.get(purchase.id) ?? 0);
+    const group = bySupplier.get(key) ?? {
+      supplierId: purchase.supplierId,
+      supplier:
+        (purchase.supplierId && supplierNames.get(purchase.supplierId)) ||
+        purchase.supplierName ||
+        'No supplier',
+      purchases: 0,
+      landedCost: 0,
+      amountPaid: 0,
+      outstanding: 0,
+      history: []
+    };
+    group.purchases += 1;
+    group.landedCost += money.total;
+    group.amountPaid += money.paid;
+    group.outstanding += money.outstanding;
+    group.history.push({
+      id: purchase.id,
+      reference: purchase.reference ?? null,
+      purchasedAt: purchase.purchasedAt,
+      total: money.total,
+      paid: money.paid,
+      outstanding: money.outstanding,
+      paymentRecorded: money.paymentRecorded
+    });
+    bySupplier.set(key, group);
+  }
+  const suppliers = [...bySupplier.values()].sort((x, y) => y.landedCost - x.landedCost);
+
   return {
     ...totals,
-    landedCost: totals.goodsCost + totals.extraCostTotal,
+    discount,
+    landedCost: Math.max(0, totals.goodsCost + totals.extraCostTotal - discount),
     returnsCount: returns.length,
     returnsTotal,
-    netLandedCost: totals.goodsCost + totals.extraCostTotal - returnsTotal,
+    outstanding: suppliers.reduce((sum, row) => sum + row.outstanding, 0),
+    netLandedCost: Math.max(0, totals.goodsCost + totals.extraCostTotal - discount - returnsTotal),
+    bySupplier: suppliers,
     recent: purchases.slice(0, 10)
   };
 }
@@ -594,7 +672,7 @@ export function lossReport(snapshot: ReportSnapshot, range: DateRange) {
     const group = groups.get(reason) ?? { reason, count: 0, qtyBase: 0, value: 0 };
     group.count += 1;
     group.qtyBase += Math.abs(Number(movement.qtyBase));
-    group.value += Math.abs(Number(movement.qtyBase)) * Number(movement.unitCost ?? 0);
+    group.value += lineCost(Math.abs(Number(movement.qtyBase)), movement.unitCost ?? 0);
     groups.set(reason, group);
   }
   const byReason = [...groups.values()];

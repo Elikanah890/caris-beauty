@@ -90,6 +90,12 @@ const nextConfig = {
   experimental: {
     optimizePackageImports: ['lucide-react', 'date-fns', 'recharts']
   },
+  webpack(config) {
+    // jsPDF only needs these to turn HTML or SVG into a PDF. Receipts are drawn
+    // directly, so leave them out of the offline download.
+    config.resolve.alias = { ...config.resolve.alias, canvg: false, dompurify: false, html2canvas: false };
+    return config;
+  },
   async headers() {
     return [
       {

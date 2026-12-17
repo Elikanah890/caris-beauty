@@ -248,6 +248,7 @@ export interface Purchase {
   deviceId: string | null;
   reference?: string | null;
   totalCost: number;
+  discount?: number;
   transportCost?: number;
   loadingCost?: number;
   otherCost?: number;
@@ -504,7 +505,7 @@ export interface PurchaseReturn {
   purchaseItemId?: string | null;
   productId: string;
   qtyBase: number;
-  refundAmount: number;
+  refundAmount?: number;
   creditAmount?: number;
   reason?: string | null;
   createdBy?: string | null;

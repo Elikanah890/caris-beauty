@@ -30,6 +30,7 @@ interface PullResponse {
   tables: Record<string, Array<Record<string, unknown>>>;
   deletions?: {
     products?: Array<{ id: string; deletedAt: string }>;
+    productUnits?: Array<{ id: string; deletedAt: string }>;
   };
 }
 
@@ -97,6 +98,9 @@ export async function pullAll(): Promise<void> {
         if (normalized.length) await table.bulkPut(normalized);
       }
     }
+    const deletedUnitIds = (data.deletions?.productUnits ?? []).map((row) => row.id).filter(Boolean);
+    if (deletedUnitIds.length > 0) await db.product_units.bulkDelete(deletedUnitIds);
+
     const deletedProductIds = (data.deletions?.products ?? [])
       .map((row) => row.id)
       .filter(Boolean);

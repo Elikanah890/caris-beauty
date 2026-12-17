@@ -24,9 +24,44 @@ export function lineTotal(qty: number, pricePerUnit: number): number {
   return roundMoney(qty * pricePerUnit);
 }
 
-/** Cost of a line = qty_base × cost_per_base (both integers). */
+/**
+ * Cost of one base unit (gram, millilitre, piece). Kept to 6 decimals because
+ * bulk goods cost fractions of a shilling per gram; only totals are rounded.
+ */
+export function roundUnitCost(value: number): number {
+  if (!Number.isFinite(value)) throw new Error('Invalid unit cost');
+  return Math.round(value * 1e6) / 1e6;
+}
+
+/** Cost of a line = round(qty_base × cost_per_base), in whole TZS. */
 export function lineCost(qtyBase: number, costPerBase: number): number {
-  return qtyBase * costPerBase;
+  return roundMoney(qtyBase * costPerBase);
+}
+
+/**
+ * Spread a purchase's extra costs and discount over its lines in proportion to
+ * goods value. The last line takes the rounding remainder, so the line totals
+ * always add up to exactly goods + extra costs − discount.
+ */
+export function allocateLandedCosts(
+  lineTotals: number[],
+  extraCost: number,
+  discount: number
+): Array<{ allocatedExtraCost: number; actualLineTotal: number }> {
+  const goods = lineTotals.reduce((sum, line) => sum + line, 0);
+  const landed = Math.max(0, goods + extraCost - discount);
+  let extraLeft = extraCost;
+  let landedLeft = landed;
+  return lineTotals.map((line, index) => {
+    const share = (total: number) =>
+      goods > 0 ? Math.floor((total * line) / goods) : Math.floor(total / lineTotals.length);
+    const isLast = index === lineTotals.length - 1;
+    const allocatedExtraCost = isLast ? extraLeft : share(extraCost);
+    const actualLineTotal = isLast ? landedLeft : share(landed);
+    extraLeft -= allocatedExtraCost;
+    landedLeft -= actualLineTotal;
+    return { allocatedExtraCost, actualLineTotal };
+  });
 }
 
 /** Profit snapshot = line total − line cost. Discount is applied at sale level. */

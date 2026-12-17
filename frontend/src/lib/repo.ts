@@ -1,6 +1,6 @@
 import { db, getDeviceForUser } from './db';
 import { nowIso, uuid } from './utils';
-import { roundTZS, toQtyBase } from './pricing';
+import { allocateLandedCosts, lineCost, roundTZS, roundUnitCost, toQtyBase } from './pricing';
 import { can } from './permissions';
 import { requestSync } from './sync';
 import type {
@@ -113,8 +113,8 @@ export async function recordSale(input: {
         const qtyBase = toQtyBase(item.qty, factor);
         if (qtyBase <= 0) throw new LocalRuleError('Quantity must be greater than zero');
         const lineTotal = roundTZS(item.qty * pricePerUnit);
-        const costPerBase = Math.round(Number(product.costPerBase));
-        const profit = lineTotal - qtyBase * costPerBase;
+        const costPerBase = Number(product.costPerBase);
+        const profit = lineTotal - lineCost(qtyBase, costPerBase);
         subtotal += lineTotal;
 
         prepared.push({
@@ -461,6 +461,7 @@ export async function recordPurchase(input: {
   supplierId: string | null;
   reference?: string | null;
   notes?: string | null;
+  discount?: number;
   transportCost?: number;
   loadingCost?: number;
   otherCost?: number;
@@ -481,6 +482,7 @@ export async function recordPurchase(input: {
   const loadingCost = Math.max(0, Math.round(Number(input.loadingCost ?? 0)));
   const otherCost = Math.max(0, Math.round(Number(input.otherCost ?? 0)));
   const extraCostTotal = transportCost + loadingCost + otherCost;
+  const requestedDiscount = Math.max(0, Math.round(Number(input.discount ?? 0)));
   const paidVia = input.paidVia && ['cash', 'mpesa', 'tigopesa', 'airtel', 'bank'].includes(input.paidVia)
     ? input.paidVia
     : null;
@@ -527,12 +529,13 @@ export async function recordPurchase(input: {
           factor = Number(conversion.factor);
         }
         const qtyBase = toQtyBase(item.qty, factor);
+        if (qtyBase <= 0) throw new LocalRuleError('Quantity must be greater than zero');
         const costPerBase =
-          item.costPerBase !== undefined
-            ? Math.max(0, Math.round(item.costPerBase))
-            : item.costPerUnit !== undefined
-              ? Math.max(0, roundTZS(item.costPerUnit / factor))
-              : Math.round(Number(product.costPerBase));
+          item.costPerUnit !== undefined
+            ? Math.max(0, roundUnitCost(item.costPerUnit / factor))
+            : item.costPerBase !== undefined
+              ? Math.max(0, roundUnitCost(item.costPerBase))
+              : Number(product.costPerBase);
         const unitCost =
           item.costPerUnit !== undefined
             ? Math.round(item.costPerUnit)
@@ -557,26 +560,19 @@ export async function recordPurchase(input: {
         });
       }
 
-      const baseForAllocation = prepared.reduce((sum, item) => sum + Number(item.lineTotal), 0);
-      let allocatedSoFar = 0;
+      const discount = Math.min(total + extraCostTotal, requestedDiscount);
+      const landedCost = total + extraCostTotal - discount;
+      const allocations = allocateLandedCosts(
+        prepared.map((item) => Number(item.lineTotal)),
+        extraCostTotal,
+        discount
+      );
       const purchaseCosts = new Map<string, { qtyBase: number; costValue: number }>();
       prepared.forEach((item, index) => {
-        const isLast = index === prepared.length - 1;
-        const rawAllocation =
-          baseForAllocation > 0
-            ? Math.floor((extraCostTotal * Number(item.lineTotal)) / baseForAllocation)
-            : Math.floor(extraCostTotal / prepared.length);
-        const allocated = isLast ? extraCostTotal - allocatedSoFar : rawAllocation;
-        const safeAllocated = Math.max(0, allocated);
-        allocatedSoFar += safeAllocated;
-        const actualLineTotal = Number(item.lineTotal) + safeAllocated;
-        const actualCostPerBase =
-          Number(item.qtyBase) > 0
-            ? Math.round(actualLineTotal / Number(item.qtyBase))
-            : Number(item.costPerBase);
-        item.allocatedExtraCost = safeAllocated;
-        item.actualCostPerBase = actualCostPerBase;
+        const { allocatedExtraCost, actualLineTotal } = allocations[index]!;
+        item.allocatedExtraCost = allocatedExtraCost;
         item.actualLineTotal = actualLineTotal;
+        item.actualCostPerBase = roundUnitCost(actualLineTotal / Number(item.qtyBase));
 
         const aggregate = purchaseCosts.get(item.productId!) ?? { qtyBase: 0, costValue: 0 };
         aggregate.qtyBase += Number(item.qtyBase);
@@ -606,13 +602,14 @@ export async function recordPurchase(input: {
         deviceId: input.device?.id ?? null,
         reference: input.reference ?? null,
         totalCost: total,
+        discount,
         transportCost,
         loadingCost,
         otherCost,
         extraCostTotal,
-        landedCost: total + extraCostTotal,
+        landedCost,
         paidVia,
-        amountPaid: paidVia ? Math.min(requestedPaid, total + extraCostTotal) : 0,
+        amountPaid: paidVia ? Math.min(requestedPaid, landedCost) : 0,
         status: 'received',
         notes: input.notes ?? null,
         createdBy: input.user.id,
@@ -638,10 +635,8 @@ export async function recordPurchase(input: {
         const denominator = stockBefore + aggregate.qtyBase;
         const newCost =
           stockBefore > 0 && denominator > 0
-            ? Math.round(
-                (stockBefore * currentCost + aggregate.costValue) / denominator
-              )
-            : Math.round(incomingCost);
+            ? roundUnitCost((stockBefore * currentCost + aggregate.costValue) / denominator)
+            : roundUnitCost(incomingCost);
         if (newCost !== currentCost) {
           await db.products.put({
             ...product,
@@ -666,11 +661,12 @@ export async function recordPurchase(input: {
             reference: input.reference ?? null,
             notes: input.notes ?? null,
             purchasedAt,
+            discount,
             transportCost,
             loadingCost,
             otherCost,
             paidVia,
-            amountPaid: paidVia ? Math.min(requestedPaid, total + extraCostTotal) : 0,
+            amountPaid: paidVia ? Math.min(requestedPaid, landedCost) : 0,
             items: prepared.map((item, index) => ({
               id: item.id,
               productId: item.productId,

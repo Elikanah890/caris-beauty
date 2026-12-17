@@ -5,6 +5,44 @@ export function roundTZS(value: number): number {
   return Math.sign(value) * Math.round(Math.abs(value));
 }
 
+/**
+ * Cost of one base unit (gram, millilitre, piece). Kept to 6 decimals because
+ * bulk goods cost fractions of a shilling per gram; only totals are rounded.
+ */
+export function roundUnitCost(value: number): number {
+  return Number.isFinite(value) ? Math.round(value * 1e6) / 1e6 : 0;
+}
+
+/** Cost of a quantity in whole TZS. */
+export function lineCost(qtyBase: number, costPerBase: number): number {
+  return roundTZS(Number(qtyBase) * Number(costPerBase));
+}
+
+/**
+ * Spread a purchase's extra costs and discount over its lines in proportion to
+ * goods value. Same rule as the server, so offline and online costs match.
+ */
+export function allocateLandedCosts(
+  lineTotals: number[],
+  extraCost: number,
+  discount: number
+): Array<{ allocatedExtraCost: number; actualLineTotal: number }> {
+  const goods = lineTotals.reduce((sum, line) => sum + line, 0);
+  const landed = Math.max(0, goods + extraCost - discount);
+  let extraLeft = extraCost;
+  let landedLeft = landed;
+  return lineTotals.map((line, index) => {
+    const share = (total: number) =>
+      goods > 0 ? Math.floor((total * line) / goods) : Math.floor(total / lineTotals.length);
+    const isLast = index === lineTotals.length - 1;
+    const allocatedExtraCost = isLast ? extraLeft : share(extraCost);
+    const actualLineTotal = isLast ? landedLeft : share(landed);
+    extraLeft -= allocatedExtraCost;
+    landedLeft -= actualLineTotal;
+    return { allocatedExtraCost, actualLineTotal };
+  });
+}
+
 export function toQtyBase(qty: number, factor: number): number {
   if (!Number.isFinite(qty) || !Number.isFinite(factor) || factor <= 0) return 0;
   return Math.sign(qty) * Math.round(Math.abs(qty) * factor);
@@ -93,7 +131,7 @@ export function computeLine(
     pricePerUnit: choice.pricePerUnit,
     lineTotal,
     costPerBase,
-    profit: lineTotal - qtyBase * costPerBase
+    profit: lineTotal - lineCost(qtyBase, costPerBase)
   };
 }
 
@@ -110,4 +148,11 @@ export function stockBaseFor(
 export function stockByUnit(stockBase: number, choice: UnitChoice): number {
   if (choice.factor <= 0) return 0;
   return stockBase / choice.factor;
+}
+
+/** Profit as a percent of the selling price of one unit. */
+export function unitMargin(product: Product, choice: UnitChoice): number {
+  if (choice.pricePerUnit <= 0) return 0;
+  const cost = Number(product.costPerBase) * choice.factor;
+  return Math.round(((choice.pricePerUnit - cost) / choice.pricePerUnit) * 100);
 }

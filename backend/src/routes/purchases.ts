@@ -17,7 +17,7 @@ const purchaseItemSchema = z.object({
   unitId: z.string().uuid(),
   qty: z.coerce.number().positive(),
   qtyBase: z.coerce.number().int().optional(),
-  costPerBase: z.coerce.number().int().min(0).optional(),
+  costPerBase: z.coerce.number().min(0).optional(),
   costPerUnit: z.coerce.number().int().min(0).optional(),
   movementId: z.string().uuid().optional()
 });
@@ -28,6 +28,7 @@ const createSchema = z.object({
   reference: z.string().max(80).nullable().optional(),
   notes: z.string().max(500).nullable().optional(),
   purchasedAt: z.string().optional(),
+  discount: z.coerce.number().int().min(0).optional(),
   transportCost: z.coerce.number().int().min(0).optional(),
   loadingCost: z.coerce.number().int().min(0).optional(),
   otherCost: z.coerce.number().int().min(0).optional(),
@@ -71,7 +72,8 @@ purchasesRouter.get(
     res.json({
       purchases: purchases.map((p) => ({
         ...(camelize(p) as Record<string, unknown>),
-        landedCost: Number(p.total_cost ?? 0) + Number(p.extra_cost_total ?? 0),
+        landedCost:
+          Number(p.total_cost ?? 0) + Number(p.extra_cost_total ?? 0) - Number(p.discount ?? 0),
         items: (byPurchase.get(p.id as string) ?? []).map((item) => {
           const mapped = camelize<Record<string, unknown>>(item);
           mapped.qty = Number(mapped.qty);

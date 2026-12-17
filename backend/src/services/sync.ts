@@ -131,6 +131,11 @@ async function upsertLww(
   await trx(table).where({ id }).update(patch);
 }
 
+/** Sync must never allow a change that the matching REST route refuses. */
+function requireOwnerRole(user: AuthUser, what: string): void {
+  if (user.role !== 'owner') throw forbidden(`Only the owner can change ${what}`);
+}
+
 async function requireFlag(
   user: AuthUser,
   flag: 'stock.adjust' | 'stock.receive' | 'sales.discount' | 'sales.void' | 'sales.make' | 'expenses.record'
@@ -171,6 +176,7 @@ async function processRow(trx: Db, user: AuthUser, row: SyncRow): Promise<void> 
 
   switch (entity) {
     case 'business': {
+      requireOwnerRole(user, 'business details');
       const allowed = snakeize(pick(payload, BUSINESS_FIELDS)) as Record<string, unknown>;
       const id = allowed.id as string | undefined;
       const existing = id
@@ -244,6 +250,7 @@ async function processRow(trx: Db, user: AuthUser, row: SyncRow): Promise<void> 
     }
 
     case 'product_units': {
+      requireOwnerRole(user, 'product units');
       const id = payload.id as string | undefined;
       if (!id) throw badRequest('product_units row needs an id');
       const existing = await trx('product_units').where({ id }).first();
@@ -276,6 +283,7 @@ async function processRow(trx: Db, user: AuthUser, row: SyncRow): Promise<void> 
     }
 
     case 'customers': {
+      requireOwnerRole(user, 'customers');
       if (op === 'delete') {
         const id = (payload.id as string) ?? row.id;
         await trx('customers')
@@ -292,6 +300,7 @@ async function processRow(trx: Db, user: AuthUser, row: SyncRow): Promise<void> 
     }
 
     case 'suppliers': {
+      requireOwnerRole(user, 'suppliers');
       if (op === 'delete') {
         const id = (payload.id as string) ?? row.id;
         await trx('suppliers')
@@ -393,30 +402,13 @@ async function processRow(trx: Db, user: AuthUser, row: SyncRow): Promise<void> 
       await requireFlag(user, 'sales.make');
       const id = payload.id as string | undefined;
       if (!id) throw badRequest('sale_items row needs an id');
-      const sale = await trx('sales').where({ id: payload.saleId }).first();
-      if (!sale) throw badRequest('Parent sale has not been synced yet');
+      // Created by the sale envelope, which checks permissions and recomputes
+      // every amount. This row is only ever a duplicate of that work, so a row
+      // the envelope did not create is never trusted.
       const existing = await trx('sale_items').where({ id }).first();
-      if (existing) return;
-      const allowed = snakeize(
-        pick(payload, [
-          'id',
-          'saleId',
-          'productId',
-          'productName',
-          'unitId',
-          'unitSymbol',
-          'qty',
-          'qtyBase',
-          'factor',
-          'pricePerUnit',
-          'pricePerBase',
-          'costPerBase',
-          'lineTotal',
-          'profit',
-          'createdAt'
-        ])
-      ) as Record<string, unknown>;
-      await trx('sale_items').insert(allowed);
+      if (!existing) {
+        throw badRequest('This row must be created by its sale envelope');
+      }
       return;
     }
 
@@ -424,21 +416,13 @@ async function processRow(trx: Db, user: AuthUser, row: SyncRow): Promise<void> 
       await requireFlag(user, 'sales.make');
       const id = payload.id as string | undefined;
       if (!id) throw badRequest('payments row needs an id');
+      // Created by the sale envelope, which checks permissions and recomputes
+      // every amount. This row is only ever a duplicate of that work, so a row
+      // the envelope did not create is never trusted.
       const existing = await trx('payments').where({ id }).first();
-      if (existing) return;
-      const allowed = snakeize(
-        pick(payload, [
-          'id',
-          'saleId',
-          'tender',
-          'amount',
-          'reference',
-          'isReversed',
-          'createdAt',
-          'updatedAt'
-        ])
-      ) as Record<string, unknown>;
-      await trx('payments').insert(allowed);
+      if (!existing) {
+        throw badRequest('This row must be created by its sale envelope');
+      }
       return;
     }
 
@@ -523,6 +507,7 @@ async function processRow(trx: Db, user: AuthUser, row: SyncRow): Promise<void> 
         notes: (payload.notes as string | null | undefined) ?? null,
         purchasedAt: payload.purchasedAt as string | undefined,
         deviceId,
+        discount: payload.discount === undefined ? undefined : Number(payload.discount),
         transportCost: payload.transportCost === undefined ? undefined : Number(payload.transportCost),
         loadingCost: payload.loadingCost === undefined ? undefined : Number(payload.loadingCost),
         otherCost: payload.otherCost === undefined ? undefined : Number(payload.otherCost),
@@ -546,28 +531,13 @@ async function processRow(trx: Db, user: AuthUser, row: SyncRow): Promise<void> 
       await requireFlag(user, 'stock.receive');
       const id = payload.id as string | undefined;
       if (!id) throw badRequest('purchase_items row needs an id');
+      // Created by the purchase envelope, which checks permissions and recomputes
+      // every amount. This row is only ever a duplicate of that work, so a row
+      // the envelope did not create is never trusted.
       const existing = await trx('purchase_items').where({ id }).first();
-      if (existing) return;
-      const allowed = snakeize(
-        pick(payload, [
-          'id',
-          'purchaseId',
-          'productId',
-          'productName',
-          'unitId',
-          'unitSymbol',
-          'qty',
-          'qtyBase',
-          'factor',
-          'costPerBase',
-          'lineTotal',
-          'allocatedExtraCost',
-          'actualCostPerBase',
-          'actualLineTotal',
-          'createdAt'
-        ])
-      ) as Record<string, unknown>;
-      await trx('purchase_items').insert(allowed);
+      if (!existing) {
+        throw badRequest('This row must be created by its purchase envelope');
+      }
       return;
     }
 
@@ -705,24 +675,27 @@ export async function pullChanges(since: Date) {
     tables[table.name] = rows.map((r) => camelize(r));
   }
 
-  const deletedProducts = (await db('sync_deletions')
-    .where({ entity: 'products' })
+  const deletionRows = (await db('sync_deletions')
+    .whereIn('entity', ['products', 'product_units'])
     .where('deleted_at', '>', since)
     .orderBy('deleted_at', 'asc')
     .limit(5000)
-    .select('entity_id', 'deleted_at')) as {
+    .select('entity', 'entity_id', 'deleted_at')) as {
+    entity: string;
     entity_id: string;
     deleted_at: Date;
   }[];
+  const deletionsFor = (entity: string) =>
+    deletionRows
+      .filter((row) => row.entity === entity)
+      .map((row) => ({ id: row.entity_id, deletedAt: row.deleted_at.toISOString() }));
 
   return {
     serverTime: serverTime.toISOString(),
     tables,
     deletions: {
-      products: deletedProducts.map((row) => ({
-        id: row.entity_id,
-        deletedAt: row.deleted_at.toISOString()
-      }))
+      products: deletionsFor('products'),
+      productUnits: deletionsFor('product_units')
     }
   };
 }

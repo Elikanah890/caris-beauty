@@ -7,6 +7,7 @@ import {
   ArrowDownRight,
   ArrowUpRight,
   CalendarDays,
+  ChevronRight,
   Download,
   FileDown,
   ReceiptText,
@@ -48,10 +49,12 @@ import {
   trendSeries
 } from '@/lib/reports';
 import { computeInsights } from '@/lib/insights';
+import { productLabel } from '@/lib/packaging';
 import { expenseCategoryLabel } from '@/lib/expense-categories';
 import { downloadEfdCsv } from '@/lib/export';
 import {
   eatDateKey,
+  formatCost,
   formatDate,
   formatDateTime,
   formatQty,
@@ -154,6 +157,7 @@ function ReportsContent() {
   const [closeDate, setCloseDate] = useState(eatDateKey());
   const [cashCounted, setCashCounted] = useState('');
   const [showAllInsights, setShowAllInsights] = useState(false);
+  const [showAllStock, setShowAllStock] = useState(false);
 
   const data = useMemo(() => {
     if (!snapshot) return null;
@@ -664,17 +668,23 @@ function ReportsContent() {
               </div>
             </div>
             <div className="mt-3 space-y-1">
-              {valuation.products.slice(0, 6).map((product) => (
+              {(showAllStock ? valuation.products : valuation.products.slice(0, 6)).map((product) => (
                 <div key={product.productId} className="flex items-center justify-between gap-2 rounded-xl px-1 py-1.5">
                   <div className="min-w-0">
-                    <p className="truncate text-[11px] font-semibold text-ink">{product.name}</p>
+                    <p className="truncate text-[11px] font-semibold text-ink">{productLabel(product)}</p>
                     <p className="text-[9px] text-muted">
-                      {formatQty(product.stockBase)} base · cost {formatTZS(product.costPerBase)}
+                      {formatQty(product.stockQty)} {product.unitSymbol} · cost {formatCost(product.costPerUnit)} /{' '}
+                      {product.unitSymbol}
                     </p>
                   </div>
                   <span className="numeric text-[11px] font-bold text-ink">{formatTZS(product.stockValue)}</span>
                 </div>
               ))}
+              {valuation.products.length > 6 && (
+                <Button variant="ghost" size="sm" onClick={() => setShowAllStock((value) => !value)}>
+                  {showAllStock ? 'Show top 6' : `Show all ${valuation.products.length}`}
+                </Button>
+              )}
             </div>
           </CardContent>
         </Card>
@@ -683,7 +693,7 @@ function ReportsContent() {
       <div className="mt-4 grid gap-4 lg:grid-cols-2">
         <Card>
           <CardHeader>
-            <CardTitle>Purchases & extra costs</CardTitle>
+            <CardTitle>Purchase expenses</CardTitle>
             <Badge variant="default">{purchases.purchaseCount} purchases</Badge>
           </CardHeader>
           <CardContent>
@@ -693,10 +703,12 @@ function ReportsContent() {
                 { label: 'Transport', value: purchases.transportCost },
                 { label: 'Loading', value: purchases.loadingCost },
                 { label: 'Other', value: purchases.otherCost },
+                { label: 'Discount', value: purchases.discount ?? 0 },
                 { label: 'Extra total', value: purchases.extraCostTotal },
                 { label: 'Landed total', value: purchases.landedCost },
                 { label: 'Returns credit', value: purchases.returnsTotal },
-                { label: 'Net landed', value: purchases.netLandedCost }
+                { label: 'Net landed', value: purchases.netLandedCost },
+                { label: 'Owed to suppliers', value: purchases.outstanding }
               ].map((item) => (
                 <div key={item.label} className="rounded-xl bg-cream/70 px-3 py-2">
                   <p className="text-[9px] uppercase tracking-wide text-muted">{item.label}</p>
@@ -704,6 +716,51 @@ function ReportsContent() {
                 </div>
               ))}
             </div>
+            {purchases.bySupplier.length > 0 && (
+              <div className="mt-3 space-y-1">
+                <p className="text-[10px] font-semibold uppercase tracking-wide text-muted">
+                  Supplier purchase history
+                </p>
+                {purchases.bySupplier.map((row) => (
+                  <details key={row.supplierId ?? 'none'} className="group rounded-xl border border-line text-[11px]">
+                    <summary className="flex cursor-pointer list-none items-center justify-between gap-3 px-3 py-2 [&::-webkit-details-marker]:hidden">
+                      <span className="flex min-w-0 items-center gap-1.5 text-ink">
+                        <ChevronRight size={13} className="shrink-0 text-muted transition group-open:rotate-90" />
+                        <span className="truncate font-semibold">{row.supplier}</span>
+                        <span className="text-muted">({row.purchases})</span>
+                      </span>
+                      <span className="shrink-0 text-right">
+                        <span className="numeric block font-semibold text-ink">{formatTZS(row.landedCost)}</span>
+                        {row.outstanding > 0 && (
+                          <span className="numeric block text-[10px] font-semibold text-berry">
+                            Owe {formatTZS(row.outstanding)}
+                          </span>
+                        )}
+                      </span>
+                    </summary>
+                    <div className="divide-y divide-line/70 border-t border-line px-3">
+                      {row.history.map((entry) => (
+                        <div key={entry.id} className="flex items-start justify-between gap-3 py-1.5 text-[10px]">
+                          <span className="text-muted">
+                            <span className="font-semibold text-ink">{entry.reference ?? 'No invoice number'}</span>
+                            <br />
+                            {formatDate(entry.purchasedAt)}
+                          </span>
+                          <span className="numeric text-right text-muted">
+                            <span className="font-semibold text-ink">{formatTZS(entry.total)}</span>
+                            <br />
+                            {entry.paymentRecorded ? `Paid ${formatTZS(entry.paid)}` : 'Payment not recorded'}
+                            {entry.outstanding > 0 && (
+                              <span className="font-semibold text-berry"> · Owe {formatTZS(entry.outstanding)}</span>
+                            )}
+                          </span>
+                        </div>
+                      ))}
+                    </div>
+                  </details>
+                ))}
+              </div>
+            )}
           </CardContent>
         </Card>
 

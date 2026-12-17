@@ -1,7 +1,7 @@
 import type { Db } from '../db';
 import { badRequest, conflict, notFound } from '../lib/errors';
 import { writeAudit } from '../lib/audit';
-import { lineTotal, roundMoney } from '../lib/money';
+import { allocateLandedCosts, lineTotal, roundMoney, roundUnitCost } from '../lib/money';
 import { uuid } from '../lib/ids';
 import { getProduct, getStock } from './stock';
 import { camelize } from '../lib/case';
@@ -25,6 +25,7 @@ export interface CreatePurchaseInput {
   notes?: string | null;
   purchasedAt?: string;
   deviceId?: string | null;
+  discount?: number;
   transportCost?: number;
   loadingCost?: number;
   otherCost?: number;
@@ -35,7 +36,7 @@ export interface CreatePurchaseInput {
 
 function mapPurchase(row: Record<string, unknown>): Record<string, unknown> {
   const mapped = camelize<Record<string, unknown>>(row);
-  mapped.landedCost = Number(row.total_cost ?? 0) + Number(row.extra_cost_total ?? 0);
+  mapped.landedCost = Math.max(0, Number(row.total_cost ?? 0) + Number(row.extra_cost_total ?? 0) - Number(row.discount ?? 0));
   return mapped;
 }
 
@@ -47,7 +48,7 @@ export async function getPurchaseDetail(trx: Db, purchaseId: string) {
     .select('p.*', 's.name as supplier_name', 'u.name as created_by_name')
     .first()) as Record<string, unknown> | undefined;
   if (!purchase) throw notFound('Purchase not found');
-  const items = (await trx('purchase_items').where({ purchase_id: purchaseId })) as Record<
+  const items = (await trx('purchase_items').where({ purchase_id: purchaseId }).orderBy('created_at')) as Record<
     string,
     unknown
   >[];
@@ -84,6 +85,7 @@ export async function createPurchase(
   const transportCost = Math.max(0, roundMoney(Number(input.transportCost ?? 0)));
   const loadingCost = Math.max(0, roundMoney(Number(input.loadingCost ?? 0)));
   const otherCost = Math.max(0, roundMoney(Number(input.otherCost ?? 0)));
+  const requestedDiscount = Math.max(0, roundMoney(Number(input.discount ?? 0)));
   const extraCostTotal = transportCost + loadingCost + otherCost;
   const requestedPaid = Math.max(0, roundMoney(Number(input.amountPaid ?? 0)));
 
@@ -164,10 +166,10 @@ export async function createPurchase(
     const product = resolved.product;
 
     let costPerBase: number;
-    if (item.costPerBase !== undefined) {
-      costPerBase = Math.max(0, roundMoney(Number(item.costPerBase)));
-    } else if (item.costPerUnit !== undefined) {
-      costPerBase = Math.max(0, roundMoney(Number(item.costPerUnit) / resolved.factor));
+    if (item.costPerUnit !== undefined) {
+      costPerBase = Math.max(0, roundUnitCost(Number(item.costPerUnit) / resolved.factor));
+    } else if (item.costPerBase !== undefined) {
+      costPerBase = Math.max(0, roundUnitCost(Number(item.costPerBase)));
     } else {
       costPerBase = product.cost_per_base;
     }
@@ -196,31 +198,21 @@ export async function createPurchase(
     });
   }
 
-  // Allocate transport, loading and other costs across lines in proportion to
-  // their goods value. The final line receives the rounding remainder so the
-  // allocated total always equals the extra cost total exactly.
-  if (prepared.length > 0) {
-    const baseForAllocation = prepared.reduce((sum, item) => sum + Number(item.line_total), 0);
-    let allocatedSoFar = 0;
-    prepared.forEach((item, index) => {
-      const isLast = index === prepared.length - 1;
-      const lineValue = Number(item.line_total);
-      const rawAllocation =
-        baseForAllocation > 0
-          ? Math.floor((extraCostTotal * lineValue) / baseForAllocation)
-          : Math.floor(extraCostTotal / prepared.length);
-      const allocated = isLast ? extraCostTotal - allocatedSoFar : rawAllocation;
-      const safeAllocated = Math.max(0, allocated);
-      allocatedSoFar += safeAllocated;
-      const actualLineTotal = lineValue + safeAllocated;
-      const qtyBase = Number(item.qty_base);
-      const actualCostPerBase =
-        qtyBase > 0 ? Math.round(actualLineTotal / qtyBase) : Number(item.cost_per_base);
-      item.allocated_extra_cost = safeAllocated;
-      item.actual_cost_per_base = actualCostPerBase;
-      item.actual_line_total = actualLineTotal;
-    });
-  }
+  const discount = Math.min(goodsTotal + extraCostTotal, requestedDiscount);
+  const landedTotal = goodsTotal + extraCostTotal - discount;
+
+  // Extra costs raise and the discount lowers what each line really cost.
+  const allocations = allocateLandedCosts(
+    prepared.map((item) => Number(item.line_total)),
+    extraCostTotal,
+    discount
+  );
+  prepared.forEach((item, index) => {
+    const { allocatedExtraCost, actualLineTotal } = allocations[index]!;
+    item.allocated_extra_cost = allocatedExtraCost;
+    item.actual_line_total = actualLineTotal;
+    item.actual_cost_per_base = roundUnitCost(actualLineTotal / Number(item.qty_base));
+  });
 
   const purchaseTotals = new Map<string, { qtyBase: number; costValue: number }>();
   for (const item of prepared) {
@@ -240,29 +232,30 @@ export async function createPurchase(
     device_id: input.deviceId ?? null,
     reference: input.reference ?? null,
     total_cost: goodsTotal,
+    discount,
     transport_cost: transportCost,
     loading_cost: loadingCost,
     other_cost: otherCost,
     extra_cost_total: extraCostTotal,
     paid_via: paidVia,
-    amount_paid: paidVia ? Math.min(requestedPaid, goodsTotal + extraCostTotal) : 0,
+    amount_paid: paidVia ? Math.min(requestedPaid, landedTotal) : 0,
     status: 'received',
     notes: input.notes ?? null,
     created_by: user.id,
     purchased_at: purchasedAt
   });
 
+  // created_at is the server's receive time, not the purchase date: devices pull
+  // items newer than their last sync, so a back-dated or late-synced purchase
+  // would otherwise never reach them. The index keeps the entered line order.
+  const receivedAt = Date.now();
   const itemRows = prepared.map((item, index) => {
     const copy = { ...item };
     delete copy.movement_id;
     return {
       ...copy,
-      id: item.id as string,
       purchase_id: purchaseId,
-      allocated_extra_cost: item.allocated_extra_cost,
-      actual_cost_per_base: item.actual_cost_per_base,
-      actual_line_total: item.actual_line_total,
-      created_at: new Date(purchasedAt.getTime() + index).toISOString()
+      created_at: new Date(receivedAt + index).toISOString()
     };
   });
   await trx('purchase_items').insert(itemRows);
@@ -313,10 +306,8 @@ export async function createPurchase(
     const denominator = previousStock + aggregate.qtyBase;
     const newCost =
       previousStock > 0 && denominator > 0
-        ? Math.round(
-            (previousStock * currentCost + aggregate.costValue) / denominator
-          )
-        : Math.round(incomingCost);
+        ? roundUnitCost((previousStock * currentCost + aggregate.costValue) / denominator)
+        : roundUnitCost(incomingCost);
 
     if (newCost !== currentCost) {
       await trx('products')
@@ -346,11 +337,12 @@ export async function createPurchase(
     entityId: purchaseId,
     details: {
       goodsTotal,
+      discount,
       extraCostTotal,
       transportCost,
       loadingCost,
       otherCost,
-      landedTotal: goodsTotal + extraCostTotal,
+      landedTotal,
       items: prepared.length,
       supplierId: input.supplierId ?? null
     }
@@ -457,7 +449,7 @@ export async function voidPurchase(trx: Db, user: AuthUser, purchaseId: string) 
     const remainingQty = Number(totals?.qty ?? 0);
     const remainingValue = Number(totals?.value ?? 0);
     if (remainingQty <= 0) continue;
-    const newCost = Math.round(remainingValue / remainingQty);
+    const newCost = roundUnitCost(remainingValue / remainingQty);
     const currentCost = Number(product.cost_per_base);
     if (newCost !== currentCost) {
       await trx('products')

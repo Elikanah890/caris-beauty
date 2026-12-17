@@ -184,7 +184,7 @@ describe('full sale flow', () => {
     expect(purchase.status).toBe(201);
     expect(purchase.body.purchase.totalCost).toBe(2500);
     expect(purchase.body.purchase.items[0].lineTotal).toBe(2500);
-    expect(purchase.body.purchase.items[0].costPerBase).toBe(3);
+    expect(purchase.body.purchase.items[0].costPerBase).toBe(2.5);
   });
 
   it('enforces employee permissions on the backend', async () => {

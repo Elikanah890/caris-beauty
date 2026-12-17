@@ -1,15 +1,23 @@
 'use client';
 
 import { useEffect, useState } from 'react';
-import { useForm, useFieldArray } from 'react-hook-form';
+import { useForm } from 'react-hook-form';
 import { zodResolver } from '@hookform/resolvers/zod';
 import { z } from 'zod';
 import { useLiveQuery } from 'dexie-react-hooks';
-import { Loader2, PackagePlus, Plus, Trash2 } from 'lucide-react';
+import { Loader2, PackagePlus, Plus } from 'lucide-react';
 import { Dialog } from '../ui/dialog';
 import { Button } from '../ui/button';
 import { Input, Label, Select } from '../ui/input';
 import { toast } from '../ui/toast';
+import { PackagingEditor } from './packaging-editor';
+import {
+  FULLY_PAID_CASH,
+  PaymentFields,
+  resolvePayment,
+  type PaymentDraft
+} from '../purchases/payment-fields';
+import { PurchaseReceiptDialog } from '../purchases/purchase-receipt';
 import { useCatalog, type CatalogProduct } from '@/lib/hooks';
 import { useAuthStore } from '@/store/auth-store';
 import { db } from '@/lib/db';
@@ -19,6 +27,7 @@ import { recordAdjustment, recordPurchase, LocalRuleError } from '@/lib/repo';
 import { can } from '@/lib/permissions';
 import { defaultChoice, roundTZS, stockDisplay } from '@/lib/pricing';
 import { formatQty, formatTZS } from '@/lib/format';
+import { bulkUnitFor, formatBaseQty, productLabel, resolvePackaging, type PackagingRow } from '@/lib/packaging';
 import { t } from '@/lib/strings';
 
 const productSchema = z
@@ -30,28 +39,17 @@ const productSchema = z
     segment: z.string().optional(),
     variant: z.string().optional(),
     baseUnitId: z.string().min(1, 'Choose a base unit'),
-    pricePerBase: z.coerce.number().int().min(0),
-    reorderLevelBase: z.coerce.number().int().min(0).default(0),
+    // Per kilogram / litre for goods counted in grams / millilitres.
+    sellingPrice: z.coerce.number().int().min(0),
+    reorderLevel: z.coerce.number().min(0).default(0),
     expiryDate: z.string().optional(),
     supplierId: z.string().optional(),
     supplierName: z.string().optional(),
-    quantity: z.coerce.number().int().positive('Quantity must be greater than zero'),
-    costPerBase: z.coerce.number().int().positive('Cost must be greater than zero'),
-    purchaseDate: z.string().optional(),
-    conversions: z
-      .array(
-        z.object({
-          unitId: z.string().min(1, 'Choose a unit'),
-          factor: z.coerce.number().int().positive('Factor must be positive'),
-          priceOverride: z
-            .preprocess(
-              (value) => (value === '' || value === undefined || value === null ? null : Number(value)),
-              z.number().int().min(0).nullable()
-            )
-            .optional()
-        })
-      )
-      .default([])
+    reference: z.string().optional(),
+    quantity: z.coerce.number().positive('Quantity must be greater than zero'),
+    stockUnitId: z.string().optional(),
+    costPerUnit: z.coerce.number().int('Use whole TZS').positive('Cost must be greater than zero'),
+    purchaseDate: z.string().optional()
   })
   .refine(
     (values) => values.supplierId !== '__new__' || Boolean(values.supplierName?.trim()),
@@ -75,6 +73,10 @@ export function CreateProductDialog({
   const [savingCategory, setSavingCategory] = useState(false);
   const baseUnits = (catalog?.units ?? []).filter((unit) => unit.isBase);
   const units = catalog?.units ?? [];
+  const [packaging, setPackaging] = useState<PackagingRow[]>([]);
+  const [payment, setPayment] = useState<PaymentDraft>(FULLY_PAID_CASH);
+  const [receiptId, setReceiptId] = useState<string | null>(null);
+  const segments = [...new Set((catalog?.products ?? []).map((entry) => entry.segment).filter(Boolean))] as string[];
 
   const suppliers = useLiveQuery(() => db.suppliers.filter((supplier) => !supplier.deletedAt).toArray(), []);
   const today = new Date().toISOString().slice(0, 10);
@@ -86,46 +88,38 @@ export function CreateProductDialog({
       segment: '',
       variant: '',
       baseUnitId: '00000000-0000-4000-8000-000000000001',
-      pricePerBase: 0,
-      reorderLevelBase: 0,
+      sellingPrice: 0,
+      reorderLevel: 0,
       supplierId: '',
       supplierName: '',
+      reference: '',
       quantity: 1,
-      costPerBase: 0,
-      purchaseDate: today,
-      conversions: []
+      stockUnitId: '',
+      costPerUnit: 0,
+      purchaseDate: today
     }
   });
-  const { control, register, handleSubmit, formState, reset, setValue, watch } = form;
-  const { fields, append, remove } = useFieldArray({ control, name: 'conversions' });
+  const { register, handleSubmit, formState, reset, setValue, watch } = form;
   const baseUnitId = watch('baseUnitId');
   const baseUnit = units.find((unit) => unit.id === baseUnitId);
   const quantity = watch('quantity');
-  const initialCost = watch('costPerBase');
+  const initialCost = watch('costPerUnit');
   const supplierId = watch('supplierId');
   const initialTotal = Math.max(0, Math.round((Number(quantity) || 0) * (Number(initialCost) || 0)));
 
-  const presetUnits = [
-    { label: 'Carton ×12', unitName: 'carton', factor: 12 },
-    { label: 'Carton ×24', unitName: 'carton', factor: 24 },
-    { label: 'Dozen', unitName: 'dozen', factor: 12 },
-    { label: 'Packet ×6', unitName: 'packet', factor: 6 },
-    { label: '1 kg = 1000 g', unitName: 'kilogram', factor: 1000 },
-    { label: 'Bag = 50 kg (50,000 g)', unitName: 'bag', factor: 50000 },
-    { label: '1 L = 1000 ml', unitName: 'litre', factor: 1000 }
-  ].filter((preset) => {
-    const found = units.find((unit) => unit.name === preset.unitName && !unit.isBase);
-    if (!found) return false;
-    if (preset.unitName === 'kilogram' || preset.unitName === 'bag') return baseUnit?.name === 'gram';
-    if (preset.unitName === 'litre') return baseUnit?.name === 'millilitre';
-    return baseUnit?.name !== 'gram' && baseUnit?.name !== 'millilitre';
-  });
-
-  const addPreset = (unitName: string, factor: number) => {
-    const unit = units.find((entry) => entry.name === unitName && !entry.isBase);
-    if (!unit) return;
-    append({ unitId: unit.id, factor, priceOverride: null });
-  };
+  // Goods counted in grams are sold and bought per kilogram (litre for ml).
+  const bulkUnit = bulkUnitFor(baseUnit, units);
+  const everydayUnit = bulkUnit ?? baseUnit;
+  const everydayFactor = bulkUnit ? 1000 : 1;
+  const packagingResult = resolvePackaging(packaging, baseUnitId, units);
+  const stockUnitOptions = units.filter(
+    (unit) =>
+      unit.id === everydayUnit?.id || packagingResult.units.some((entry) => entry.unitId === unit.id)
+  );
+  const stockUnit =
+    stockUnitOptions.find((unit) => unit.id === watch('stockUnitId')) ?? everydayUnit;
+  const stockUnitFactor =
+    packagingResult.units.find((entry) => entry.unitId === stockUnit?.id)?.factor ?? everydayFactor;
 
   useEffect(() => {
     if (!open) return;
@@ -134,15 +128,18 @@ export function CreateProductDialog({
       segment: '',
       variant: '',
       baseUnitId: '00000000-0000-4000-8000-000000000001',
-      pricePerBase: 0,
-      reorderLevelBase: 0,
+      sellingPrice: 0,
+      reorderLevel: 0,
       supplierId: '',
       supplierName: '',
+      reference: '',
       quantity: 1,
-      costPerBase: 0,
-      purchaseDate: new Date().toISOString().slice(0, 10),
-      conversions: []
+      stockUnitId: '',
+      costPerUnit: 0,
+      purchaseDate: new Date().toISOString().slice(0, 10)
     });
+    setPackaging([]);
+    setPayment(FULLY_PAID_CASH);
     setError(null);
   }, [open, reset]);
 
@@ -180,20 +177,38 @@ export function CreateProductDialog({
       setError('You need the stock.receive permission to add products.');
       return;
     }
+    if (packagingResult.error) {
+      setError(packagingResult.error);
+      return;
+    }
+    const paid = resolvePayment(payment, initialTotal);
+    if (paid.error) {
+      setError(paid.error);
+      return;
+    }
     setError(null);
     try {
-      const conversions = values.conversions
-        .filter((conversion) => conversion.unitId && conversion.unitId !== values.baseUnitId)
-        .map((conversion) => ({
-          unitId: conversion.unitId,
-          factor: conversion.factor,
-          priceOverride:
-            conversion.priceOverride === undefined || conversion.priceOverride === null
-              ? null
-              : Number(conversion.priceOverride)
-        }));
+      let conversions = packagingResult.units;
+      let pricePerBase = values.sellingPrice;
+      if (bulkUnit) {
+        // Keep the exact kilogram price. The per-gram price is a whole shilling,
+        // and at least 1 so that weighing out a few grams is never free.
+        const own = conversions.find((entry) => entry.unitId === bulkUnit.id)?.priceOverride;
+        const bulkPrice = own ?? values.sellingPrice;
+        pricePerBase = bulkPrice > 0 ? Math.max(1, Math.round(bulkPrice / everydayFactor)) : 0;
+        conversions = [
+          { unitId: bulkUnit.id, factor: everydayFactor, priceOverride: bulkPrice },
+          ...conversions
+            .filter((entry) => entry.unitId !== bulkUnit.id)
+            .map((entry) => ({
+              ...entry,
+              priceOverride:
+                entry.priceOverride ?? Math.round((bulkPrice * entry.factor) / everydayFactor)
+            }))
+        ];
+      }
       const supplierIsNew = values.supplierId === '__new__';
-      await apiRequest('/products/with-stock', {
+      const created = await apiRequest<{ purchase: { id: string } }>('/products/with-stock', {
         method: 'POST',
         body: {
           product: {
@@ -204,16 +219,20 @@ export function CreateProductDialog({
             segment: values.segment || null,
             variant: values.variant || null,
             baseUnitId: values.baseUnitId,
-            pricePerBase: values.pricePerBase,
-            reorderLevelBase: values.reorderLevelBase,
+            pricePerBase,
+            reorderLevelBase: Math.round(values.reorderLevel * everydayFactor),
             expiryDate: values.expiryDate || null,
             units: conversions
           },
           initialStock: {
             supplierId: supplierIsNew ? null : values.supplierId || null,
             supplierName: supplierIsNew ? values.supplierName?.trim() : null,
+            reference: values.reference?.trim() || null,
             quantity: values.quantity,
-            costPerBase: values.costPerBase,
+            unitId: stockUnit?.id ?? values.baseUnitId,
+            costPerUnit: values.costPerUnit,
+            paidVia: paid.paidVia,
+            amountPaid: paid.amountPaid,
             purchaseDate: values.purchaseDate
               ? new Date(`${values.purchaseDate}T12:00:00`).toISOString()
               : new Date().toISOString()
@@ -224,6 +243,7 @@ export function CreateProductDialog({
       // look like a failed save (which would tempt the user to create it twice).
       try {
         await pullAll();
+        setReceiptId(created.purchase.id);
       } catch {
         requestSync(200);
       }
@@ -236,6 +256,8 @@ export function CreateProductDialog({
   };
 
   return (
+    <>
+    <PurchaseReceiptDialog purchaseId={receiptId} onClose={() => setReceiptId(null)} />
     <Dialog
       open={open}
       onOpenChange={onOpenChange}
@@ -262,7 +284,12 @@ export function CreateProductDialog({
           </div>
           <div>
             <Label htmlFor="segment">Segment (optional)</Label>
-            <Input id="segment" placeholder="e.g. Skincare, Beverages" {...register('segment')} />
+            <Input id="segment" list="segments" placeholder="e.g. Grains, Beverages" {...register('segment')} />
+            <datalist id="segments">
+              {segments.map((segment) => (
+                <option key={segment} value={segment} />
+              ))}
+            </datalist>
           </div>
           <div>
             <Label htmlFor="variant">Variant (optional)</Label>
@@ -320,30 +347,32 @@ export function CreateProductDialog({
                 </option>
               ))}
             </Select>
-            <p className="mt-1 text-[10px] text-muted">Stock is always tracked in this unit.</p>
+            <p className="mt-1 text-[10px] text-muted">
+              Choose gram for goods sold by weight, millilitre for liquids, piece for everything else.
+            </p>
           </div>
         </div>
 
         <div className="rounded-2xl border border-line bg-cream/50 p-3">
           <div className="grid gap-3 sm:grid-cols-2">
             <div>
-              <Label htmlFor="pricePerBase">Selling price per {baseUnit?.symbol ?? 'base unit'}</Label>
+              <Label htmlFor="sellingPrice">Selling price per {everydayUnit?.symbol ?? 'unit'}</Label>
               <Input
-                id="pricePerBase"
+                id="sellingPrice"
                 type="number"
                 min={0}
                 step={1}
-                {...register('pricePerBase')}
+                {...register('sellingPrice')}
               />
             </div>
             <div>
-              <Label htmlFor="reorder">Reorder level</Label>
+              <Label htmlFor="reorder">Reorder level ({everydayUnit?.symbol ?? 'unit'})</Label>
               <Input
                 id="reorder"
                 type="number"
                 min={0}
-                step={1}
-                {...register('reorderLevelBase')}
+                step="any"
+                {...register('reorderLevel')}
               />
             </div>
           </div>
@@ -357,83 +386,7 @@ export function CreateProductDialog({
           <Input id="expiry" type="date" {...register('expiryDate')} />
         </div>
 
-        <div className="rounded-2xl border border-line p-3">
-          <div className="mb-2 flex items-center justify-between">
-            <div>
-              <p className="text-xs font-semibold text-ink">Selling units</p>
-              <p className="text-[10px] text-muted">
-                Optional conversions, e.g. kilogram = 1,000 grams.
-              </p>
-            </div>
-            <Button
-              type="button"
-              variant="soft"
-              size="sm"
-              onClick={() =>
-                append({ unitId: '', factor: 1000, priceOverride: null })
-              }
-            >
-              <Plus size={13} /> Add unit
-            </Button>
-          </div>
-          {presetUnits.length > 0 && (
-            <div className="mb-2 flex flex-wrap gap-1.5">
-              {presetUnits.map((preset) => (
-                <button
-                  key={preset.label}
-                  type="button"
-                  onClick={() => addPreset(preset.unitName, preset.factor)}
-                  className="rounded-full border border-line bg-white px-2.5 py-1 text-[10px] font-medium text-muted transition hover:border-brand-300 hover:text-ink"
-                >
-                  + {preset.label}
-                </button>
-              ))}
-            </div>
-          )}
-          {fields.length === 0 && (
-            <p className="rounded-xl bg-cream px-3 py-2 text-[11px] text-muted">
-              This product will sell in its base unit only.
-            </p>
-          )}
-          {fields.map((field, index) => (
-            <div key={field.id} className="mt-2 grid grid-cols-[1fr_84px_1fr_30px] items-end gap-1.5">
-              <div>
-                <Label className="mb-1 text-[9px]">Unit</Label>
-                <Select {...register(`conversions.${index}.unitId`)}>
-                  <option value="">Choose</option>
-                  {units
-                    .filter((unit) => !unit.isBase)
-                    .map((unit) => (
-                      <option key={unit.id} value={unit.id}>
-                        {unit.name}
-                      </option>
-                    ))}
-                </Select>
-              </div>
-              <div>
-                <Label className="mb-1 text-[9px]">Factor</Label>
-                <Input type="number" min={1} {...register(`conversions.${index}.factor`)} />
-              </div>
-              <div>
-                <Label className="mb-1 text-[9px]">Price override</Label>
-                <Input
-                  type="number"
-                  min={0}
-                  placeholder="auto"
-                  {...register(`conversions.${index}.priceOverride`)}
-                />
-              </div>
-              <button
-                type="button"
-                onClick={() => remove(index)}
-                className="mb-1 flex h-9 w-8 items-center justify-center rounded-lg text-muted hover:bg-[#fbecef] hover:text-berry"
-                aria-label="Remove unit"
-              >
-                <Trash2 size={14} />
-              </button>
-            </div>
-          ))}
-        </div>
+        <PackagingEditor rows={packaging} onChange={setPackaging} baseUnitId={baseUnitId} units={units} />
 
         <div className="rounded-2xl border border-brand-200 bg-brand-50/40 p-3">
           <div className="mb-2 flex items-center justify-between gap-2">
@@ -475,8 +428,28 @@ export function CreateProductDialog({
               <Input id="purchaseDate" type="date" {...register('purchaseDate')} />
             </div>
             <div>
-              <Label htmlFor="quantity">Quantity ({baseUnit?.symbol ?? 'base unit'})</Label>
-              <Input id="quantity" type="number" min={1} step={1} {...register('quantity')} />
+              <Label htmlFor="quantity">Quantity</Label>
+              <div className="flex gap-1.5">
+                <Input id="quantity" type="number" min={0} step="any" {...register('quantity')} />
+                <Select
+                  aria-label="Quantity unit"
+                  className="w-28 shrink-0"
+                  value={stockUnit?.id ?? ''}
+                  onChange={(event) => setValue('stockUnitId', event.target.value)}
+                >
+                  {stockUnitOptions.map((unit) => (
+                    <option key={unit.id} value={unit.id}>
+                      {unit.name}
+                    </option>
+                  ))}
+                </Select>
+              </div>
+              {stockUnit && stockUnit.id !== everydayUnit?.id && (
+                <p className="mt-1 text-[10px] text-muted">
+                  = {formatQty(((Number(quantity) || 0) * stockUnitFactor) / everydayFactor)}{' '}
+                  {everydayUnit?.symbol} into stock
+                </p>
+              )}
               {formState.errors.quantity && (
                 <p className="mt-1 text-xs font-medium text-berry">
                   {formState.errors.quantity.message}
@@ -484,13 +457,20 @@ export function CreateProductDialog({
               )}
             </div>
             <div>
-              <Label htmlFor="costPerBase">Cost per {baseUnit?.symbol ?? 'base unit'}</Label>
-              <Input id="costPerBase" type="number" min={1} step={1} {...register('costPerBase')} />
-              {formState.errors.costPerBase && (
+              <Label htmlFor="costPerUnit">Cost per {stockUnit?.symbol ?? 'unit'}</Label>
+              <Input id="costPerUnit" type="number" min={1} step={1} {...register('costPerUnit')} />
+              {formState.errors.costPerUnit && (
                 <p className="mt-1 text-xs font-medium text-berry">
-                  {formState.errors.costPerBase.message}
+                  {formState.errors.costPerUnit.message}
                 </p>
               )}
+            </div>
+            <div className="sm:col-span-2">
+              <Label htmlFor="initial-reference">Invoice number (optional)</Label>
+              <Input id="initial-reference" {...register('reference')} />
+            </div>
+            <div className="sm:col-span-2">
+              <PaymentFields value={payment} onChange={setPayment} total={initialTotal} idPrefix="initial-payment" />
             </div>
           </div>
         </div>
@@ -512,6 +492,7 @@ export function CreateProductDialog({
         </div>
       </form>
     </Dialog>
+    </>
   );
 }
 
@@ -540,6 +521,8 @@ export function StockInDialog({
   const suppliers = useLiveQuery(() => db.suppliers.filter((s) => !s.deletedAt).toArray(), []);
   const [error, setError] = useState<string | null>(null);
   const primary = product ? defaultChoice(product.choices) : null;
+  const [payment, setPayment] = useState<PaymentDraft>(FULLY_PAID_CASH);
+  const [receiptId, setReceiptId] = useState<string | null>(null);
 
   const {
     register,
@@ -568,8 +551,11 @@ export function StockInDialog({
       reference: '',
       notes: ''
     });
+    setPayment(FULLY_PAID_CASH);
     setError(null);
-  }, [open, product, primary, reset]);
+    // Once per opening: a background sync must not wipe what is being typed.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [open, product?.id, reset]);
 
   useEffect(() => {
     if (!choice || !product) return;
@@ -580,16 +566,27 @@ export function StockInDialog({
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [unitId]);
 
-  if (!product || !choice) return null;
+  // Outside the form: the product is cleared as soon as the form closes.
+  const receipt = <PurchaseReceiptDialog purchaseId={receiptId} onClose={() => setReceiptId(null)} />;
+  if (!product || !choice) return receipt;
+
+  const total = roundTZS((Number(qty) || 0) * (Number(cost) || 0));
 
   const onSubmit = async (values: StockInForm) => {
     if (!user) return;
+    const paid = resolvePayment(payment, total);
+    if (paid.error) {
+      setError(paid.error);
+      return;
+    }
     setError(null);
     try {
-      await recordPurchase({
+      const saved = await recordPurchase({
         supplierId: values.supplierId || null,
         reference: values.reference || null,
         notes: values.notes || null,
+        paidVia: paid.paidVia,
+        amountPaid: paid.amountPaid,
         items: [
           {
             productId: product.id,
@@ -602,6 +599,7 @@ export function StockInDialog({
         device
       });
       toast.success('Stock received', `${formatQty(values.qty)} ${choice.unitSymbol} of ${product.name}`);
+      setReceiptId(saved.id);
       onOpenChange(false);
     } catch (err) {
       setError(err instanceof LocalRuleError ? err.message : 'Could not receive stock');
@@ -609,10 +607,12 @@ export function StockInDialog({
   };
 
   return (
+    <>
+    {receipt}
     <Dialog
       open={open}
       onOpenChange={onOpenChange}
-      title={`${t.stock.stockIn} · ${product.name}`}
+      title={`${t.stock.stockIn} · ${productLabel(product)}`}
       description={`Currently ${formatQty(stockDisplay(product.stockBase, choice))} ${choice.unitSymbol} on hand.`}
       size="md"
     >
@@ -632,6 +632,11 @@ export function StockInDialog({
             <Label htmlFor="stock-qty">Quantity</Label>
             <Input id="stock-qty" type="number" min={0.001} step="any" {...register('qty')} />
             {errors.qty && <p className="mt-1 text-xs text-berry">{errors.qty.message}</p>}
+            {choice.unitId !== primary?.unitId && choice.factor > 1 && (
+              <p className="mt-1 text-[10px] text-muted">
+                = {formatBaseQty((Number(qty) || 0) * choice.factor, product)} into stock
+              </p>
+            )}
           </div>
         </div>
         <div>
@@ -659,10 +664,11 @@ export function StockInDialog({
           <div className="flex items-center justify-between">
             <span className="text-xs text-muted">Total cost</span>
             <span className="numeric font-display text-xl font-semibold text-ink">
-              {formatTZS(roundTZS((Number(qty) || 0) * (Number(cost) || 0)))}
+              {formatTZS(total)}
             </span>
           </div>
         </div>
+        <PaymentFields value={payment} onChange={setPayment} total={total} idPrefix="stock-payment" />
         {error && (
           <div className="rounded-xl border border-[#f0cdd5] bg-[#fbecef] px-3 py-2 text-xs font-medium text-berry">
             {error}
@@ -679,6 +685,7 @@ export function StockInDialog({
         </div>
       </form>
     </Dialog>
+    </>
   );
 }
 
@@ -725,7 +732,9 @@ export function AdjustStockDialog({
     if (!open || !primary) return;
     reset({ reason: 'damaged', unitId: primary.unitId, qty: 0, note: '' });
     setError(null);
-  }, [open, primary, reset]);
+    // Once per opening, like stock in above.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [open, product?.id, reset]);
 
   if (!product || !choice) return null;
 

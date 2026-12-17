@@ -8,19 +8,29 @@ import { Badge } from '@/components/ui/badge';
 import { EmptyState } from '@/components/ui/misc';
 import { apiRequest } from '@/lib/api';
 import { db } from '@/lib/db';
-import { formatDate, formatTZS } from '@/lib/format';
+import { formatCost, formatDate } from '@/lib/format';
+import type { CatalogProduct } from '@/lib/hooks';
+import { formatBaseQty } from '@/lib/packaging';
+import { defaultChoice } from '@/lib/pricing';
 import type { PurchaseBatch } from '@/lib/types';
 
-export function ProductBatches({ productId, refreshKey = 0 }: { productId: string; refreshKey?: number }) {
+export function ProductBatches({ product, refreshKey = 0 }: { product: CatalogProduct; refreshKey?: number }) {
+  const productId = product.id;
+  const stockUnit = defaultChoice(product.choices);
   const [rows, setRows] = useState<PurchaseBatch[] | null>(null);
   const [error, setError] = useState<string | null>(null);
   const localRows = useLiveQuery(
-    () =>
-      db.purchase_batches
-        .where('productId')
-        .equals(productId)
-        .reverse()
-        .sortBy('purchasedAt'),
+    async () => {
+      const [batches, suppliers] = await Promise.all([
+        db.purchase_batches.where('productId').equals(productId).reverse().sortBy('purchasedAt'),
+        db.suppliers.toArray()
+      ]);
+      const names = new Map(suppliers.map((supplier) => [supplier.id, supplier.name]));
+      return batches.map((batch) => ({
+        ...batch,
+        supplierName: batch.supplierName ?? names.get(batch.supplierId ?? '') ?? null
+      }));
+    },
     [productId, refreshKey]
   );
 
@@ -39,8 +49,9 @@ export function ProductBatches({ productId, refreshKey = 0 }: { productId: strin
       })
       .catch((err: unknown) => {
         if (!active) return;
-        setRows([]);
-        setError(err instanceof Error ? err.message : 'Could not load purchase batches');
+        // Fall back to the copy on this device before showing an error.
+        setRows(localRows ?? []);
+        if (!localRows?.length) setError(err instanceof Error ? err.message : 'Could not load purchase batches');
       });
     return () => {
       active = false;
@@ -81,12 +92,12 @@ export function ProductBatches({ productId, refreshKey = 0 }: { productId: strin
                     </p>
                   </div>
                   <p className="numeric shrink-0 text-xs font-bold text-ink">
-                    {formatTZS(batch.unitCost)}/base
+                    {formatCost(Number(batch.unitCost) * stockUnit.factor)} / {stockUnit.unitSymbol}
                   </p>
                 </div>
                 <p className="mt-1 text-[10px] text-muted">
-                  Remaining {Number(batch.qtyRemainingBase).toLocaleString()} of{' '}
-                  {Number(batch.qtyReceivedBase).toLocaleString()} base
+                  {formatBaseQty(batch.qtyRemainingBase, product)} left of{' '}
+                  {formatBaseQty(batch.qtyReceivedBase, product)} received
                 </p>
               </div>
             ))}

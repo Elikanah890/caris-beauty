@@ -7,6 +7,7 @@ import { useAuthStore } from '@/store/auth-store';
 import { useCustomers } from '@/lib/hooks';
 import { can } from '@/lib/permissions';
 import { formatQty, formatTZS } from '@/lib/format';
+import { productLabel } from '@/lib/packaging';
 import { t } from '@/lib/strings';
 import { Button } from '../ui/button';
 import { Input, Label } from '../ui/input';
@@ -143,7 +144,7 @@ export function CartPanel({
                 <div className="min-w-0 flex-1">
                   <div className="flex items-start justify-between gap-2">
                     <div className="min-w-0">
-                      <p className="truncate text-xs font-semibold text-ink">{line.product.name}</p>
+                      <p className="truncate text-xs font-semibold text-ink">{productLabel(line.product)}</p>
                       <p className="text-[10px] text-muted">
                         {formatTZS(line.choice.pricePerUnit)} / {line.choice.unitSymbol}
                       </p>

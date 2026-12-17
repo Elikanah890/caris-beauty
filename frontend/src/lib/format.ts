@@ -5,6 +5,12 @@ export function formatTZS(amount: number | string | null | undefined): string {
   return `TZS ${Math.round(Number.isFinite(value) ? value : 0).toLocaleString('en-US')}`;
 }
 
+/** Unit cost, which may be a fraction of a shilling: "TZS 2.45". */
+export function formatCost(amount: number | string | null | undefined): string {
+  const value = Number(amount ?? 0);
+  return `TZS ${(Number.isFinite(value) ? value : 0).toLocaleString('en-US', { maximumFractionDigits: 2 })}`;
+}
+
 export function formatNumber(value: number | string | null | undefined): string {
   const n = Number(value ?? 0);
   return (Number.isFinite(n) ? n : 0).toLocaleString('en-US', {

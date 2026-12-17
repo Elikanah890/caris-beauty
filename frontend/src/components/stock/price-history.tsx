@@ -6,7 +6,9 @@ import { Card, CardContent, CardHeader, CardTitle } from '@/components/ui/card';
 import { Badge } from '@/components/ui/badge';
 import { EmptyState } from '@/components/ui/misc';
 import { apiRequest } from '@/lib/api';
-import { formatDateTime, formatTZS } from '@/lib/format';
+import { formatCost, formatDateTime } from '@/lib/format';
+import type { CatalogProduct } from '@/lib/hooks';
+import { defaultChoice } from '@/lib/pricing';
 import type { PriceHistoryEntry } from '@/lib/types';
 
 const TYPE_LABEL: Record<PriceHistoryEntry['priceType'], string> = {
@@ -15,11 +17,9 @@ const TYPE_LABEL: Record<PriceHistoryEntry['priceType'], string> = {
   selling_unit: 'Unit price'
 };
 
-function priceLabel(value: number | null): string {
-  return value === null || value === undefined ? 'Automatic' : formatTZS(value);
-}
-
-export function PriceHistory({ productId, refreshKey = 0 }: { productId: string; refreshKey?: number }) {
+export function PriceHistory({ product, refreshKey = 0 }: { product: CatalogProduct; refreshKey?: number }) {
+  const productId = product.id;
+  const costUnit = defaultChoice(product.choices);
   const [rows, setRows] = useState<PriceHistoryEntry[] | null>(null);
   const [error, setError] = useState<string | null>(null);
 
@@ -70,16 +70,24 @@ export function PriceHistory({ productId, refreshKey = 0 }: { productId: string;
           />
         ) : (
           <div className="space-y-2">
-            {rows.map((row) => (
+            {rows.map((row) => {
+              // Costs are stored per gram / ml / piece and read per kg / L / piece.
+              const isCost = row.priceType === 'purchase';
+              const label = (value: number | null) =>
+                value === null || value === undefined
+                  ? 'Automatic'
+                  : formatCost(Number(value) * (isCost ? costUnit.factor : 1));
+              const symbol = isCost ? costUnit.unitSymbol : row.unitSymbol ?? product.baseUnitSymbol;
+              return (
               <div key={row.id} className="rounded-xl border border-line px-3 py-2.5">
                 <div className="flex items-start justify-between gap-2">
                   <div>
                     <p className="text-xs font-semibold text-ink">
                       {TYPE_LABEL[row.priceType]}
-                      {row.unitSymbol ? ` · ${row.unitSymbol}` : ''}
+                      {symbol ? ` · per ${symbol}` : ''}
                     </p>
                     <p className="mt-0.5 text-[11px] text-muted">
-                      {priceLabel(row.oldPrice)} → <span className="font-semibold text-ink">{priceLabel(row.newPrice)}</span>
+                      {label(row.oldPrice)} → <span className="font-semibold text-ink">{label(row.newPrice)}</span>
                     </p>
                   </div>
                   <p className="shrink-0 text-[10px] text-muted">{formatDateTime(row.createdAt)}</p>
@@ -89,7 +97,8 @@ export function PriceHistory({ productId, refreshKey = 0 }: { productId: string;
                   {row.reason ? ` · ${row.reason}` : ''}
                 </p>
               </div>
-            ))}
+              );
+            })}
           </div>
         )}
       </CardContent>

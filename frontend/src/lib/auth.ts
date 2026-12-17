@@ -196,13 +196,6 @@ export async function offlineLogin(
       'Please connect to the internet for your first login.'
     );
   }
-  if (!isCacheFresh(credential)) {
-    throw new ApiError(
-      0,
-      'OFFLINE',
-      'Your offline login has expired. Connect to the internet and sign in again.'
-    );
-  }
 
   const hash = await derivePasswordHash(
     password.trim(),

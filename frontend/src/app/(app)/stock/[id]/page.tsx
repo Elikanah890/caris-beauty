@@ -28,13 +28,17 @@ import {
 import { PriceEditDialog } from '@/components/stock/price-edit-dialog';
 import { PriceHistory } from '@/components/stock/price-history';
 import { ProductBatches } from '@/components/stock/product-batches';
+import { EditProductDialog } from '@/components/stock/edit-product-dialog';
+import { PurchaseReceiptDialog } from '@/components/purchases/purchase-receipt';
 import { useCatalog, type CatalogProduct } from '@/lib/hooks';
 import { db } from '@/lib/db';
 import { apiRequest } from '@/lib/api';
 import { useAuthStore } from '@/store/auth-store';
 import { can } from '@/lib/permissions';
-import { defaultChoice, stockDisplay } from '@/lib/pricing';
-import { formatDate, formatDateTime, formatQty, formatTZS } from '@/lib/format';
+import { defaultChoice, lineCost, unitMargin } from '@/lib/pricing';
+import { formatBaseQty, packagingLabel, packBreakdown, productLabel } from '@/lib/packaging';
+import { buyingCostHistory } from '@/lib/purchases';
+import { formatCost, formatDate, formatDateTime, formatQty, formatTZS } from '@/lib/format';
 import { t } from '@/lib/strings';
 import { toast } from '@/components/ui/toast';
 import { cn } from '@/lib/utils';
@@ -61,6 +65,9 @@ function StockDetailContent() {
   const [stockInOpen, setStockInOpen] = useState(false);
   const [adjustOpen, setAdjustOpen] = useState(false);
   const [priceOpen, setPriceOpen] = useState(false);
+  const [editOpen, setEditOpen] = useState(false);
+  const [receiptId, setReceiptId] = useState<string | null>(null);
+  const [purchasesShown, setPurchasesShown] = useState(10);
   const [historyVersion, setHistoryVersion] = useState(0);
   const [deleteOpen, setDeleteOpen] = useState(false);
   const [deleting, setDeleting] = useState(false);
@@ -71,17 +78,43 @@ function StockDetailContent() {
     [id]
   );
 
+  const purchased = useLiveQuery(async () => {
+    const items = await db.purchase_items.where('productId').equals(id).toArray();
+    const ids = [...new Set(items.map((item) => item.purchaseId))];
+    const [purchases, suppliers] = await Promise.all([
+      db.purchases.where('id').anyOf(ids).toArray(),
+      db.suppliers.toArray()
+    ]);
+    return { items, purchases, supplierNames: new Map(suppliers.map((entry) => [entry.id, entry.name])) };
+  }, [id]);
+
   const summary = useMemo(() => {
     if (!product) return null;
     const primary = defaultChoice(product.choices);
-    const stock = stockDisplay(product.stockBase, primary);
-    const value = Math.max(0, product.stockBase) * Number(product.costPerBase);
-    const margin =
-      product.pricePerBase > 0
-        ? Math.round(((product.pricePerBase - product.costPerBase) / product.pricePerBase) * 100)
-        : 0;
-    return { primary, stock, value, margin };
+    return {
+      primary,
+      packs: packBreakdown(product.stockBase, product),
+      value: lineCost(Math.max(0, product.stockBase), product.costPerBase),
+      margin: unitMargin(product, primary)
+    };
   }, [product]);
+
+  const history = useMemo(() => {
+    if (!purchased || !summary) return null;
+    const rows = buyingCostHistory(purchased.items, purchased.purchases, summary.primary.factor);
+    const costs = rows.filter((row) => row.purchase.status === 'received');
+    const values = costs.map((row) => row.unitCost);
+    return {
+      rows,
+      stats: values.length
+        ? [
+            { label: 'Latest', value: values[0]! },
+            { label: 'Lowest', value: Math.min(...values) },
+            { label: 'Highest', value: Math.max(...values) }
+          ]
+        : []
+    };
+  }, [purchased, summary]);
 
   if (!catalog) {
     return (
@@ -144,10 +177,15 @@ function StockDetailContent() {
 
       <PageHeader
         eyebrow={product.categoryName ?? 'Product'}
-        title={product.name}
+        title={productLabel(product)}
         subtitle={product.sku ? `SKU ${product.sku}` : product.barcode ? `Barcode ${product.barcode}` : 'No SKU'}
         actions={
           <>
+            {user?.role === 'owner' && (
+              <Button variant="outline" onClick={() => setEditOpen(true)}>
+                <Package size={15} /> Edit product
+              </Button>
+            )}
             {can(user, 'prices.edit') && (
               <Button variant="outline" onClick={() => setPriceOpen(true)}>
                 <PencilLine size={15} /> Edit prices
@@ -173,7 +211,8 @@ function StockDetailContent() {
             {[
               {
                 label: 'On hand',
-                value: `${formatQty(summary.stock)} ${summary.primary.unitSymbol}`,
+                value: formatBaseQty(product.stockBase, product),
+                hint: summary.packs,
                 icon: Package,
                 tone: 'text-brand-600 bg-brand-50'
               },
@@ -191,7 +230,7 @@ function StockDetailContent() {
               },
               {
                 label: 'Reorder at',
-                value: `${formatQty(product.reorderLevelBase)} base`,
+                value: formatBaseQty(product.reorderLevelBase, product),
                 icon: CalendarDays,
                 tone: 'text-[#9a7020] bg-[#fdf3dd]'
               }
@@ -207,11 +246,98 @@ function StockDetailContent() {
                       {item.label}
                     </p>
                     <p className="numeric mt-0.5 text-sm font-semibold text-ink">{item.value}</p>
+                    {'hint' in item && item.hint && <p className="text-[10px] text-muted">= {item.hint}</p>}
                   </CardContent>
                 </Card>
               );
             })}
           </div>
+
+          <Card>
+            <CardHeader>
+              <CardTitle>Purchase and buying cost history</CardTitle>
+              <Badge variant="default">{history?.rows.length ?? 0}</Badge>
+            </CardHeader>
+            <CardContent>
+              {!history || !purchased ? (
+                <div className="space-y-2">
+                  {[0, 1, 2].map((index) => (
+                    <div key={index} className="h-12 animate-pulse rounded-xl bg-cream" />
+                  ))}
+                </div>
+              ) : history.rows.length === 0 ? (
+                <EmptyState
+                  title="No purchases yet"
+                  description="Purchases of this product will appear here."
+                  icon={<Package size={20} />}
+                />
+              ) : (
+                <div className="space-y-2">
+                  {history.stats.length > 0 && (
+                    <div className="grid grid-cols-3 gap-2 rounded-xl bg-cream/60 px-3 py-2">
+                      {history.stats.map((stat) => (
+                        <div key={stat.label}>
+                          <p className="text-[9px] uppercase tracking-wide text-muted">
+                            {stat.label} / {summary.primary.unitSymbol}
+                          </p>
+                          <p className="numeric text-xs font-semibold text-ink">{formatCost(stat.value)}</p>
+                        </div>
+                      ))}
+                    </div>
+                  )}
+                  {history.rows.slice(0, purchasesShown).map(({ item, purchase, unitCost, change }) => (
+                    <button
+                      key={item.id}
+                      type="button"
+                      disabled={!can(user, 'stock.receive')}
+                      onClick={() => setReceiptId(purchase.id)}
+                      className="flex w-full items-start justify-between gap-3 rounded-xl border border-line px-3 py-2.5 text-left transition enabled:hover:bg-cream/40"
+                    >
+                      <div className="min-w-0">
+                        <p className="text-xs font-semibold text-ink">
+                          {purchased.supplierNames.get(purchase.supplierId ?? '') ??
+                            purchase.supplierName ??
+                            'No supplier'}
+                          {purchase.reference ? ` · ${purchase.reference}` : ''}
+                        </p>
+                        <p className="mt-0.5 text-[10px] text-muted">
+                          {formatDate(purchase.purchasedAt)} · {formatQty(item.qty)} {item.unitSymbol} at{' '}
+                          {formatTZS(Number(item.lineTotal) / Number(item.qty))}
+                        </p>
+                        {purchase.status === 'voided' && (
+                          <Badge variant="danger" className="mt-1">
+                            Voided
+                          </Badge>
+                        )}
+                      </div>
+                      <div className="shrink-0 text-right">
+                        <p className="numeric text-xs font-bold text-ink">
+                          {formatTZS(item.actualLineTotal ?? item.lineTotal)}
+                        </p>
+                        <p className="text-[10px] text-muted">
+                          actual {formatCost(unitCost)} / {summary.primary.unitSymbol}
+                        </p>
+                        {change !== null && change !== 0 && (
+                          <p className={cn('text-[10px] font-semibold', change > 0 ? 'text-berry' : 'text-moss')}>
+                            {change > 0 ? 'Up' : 'Down'} {Math.abs(change)}%
+                          </p>
+                        )}
+                      </div>
+                    </button>
+                  ))}
+                  {history.rows.length > purchasesShown && (
+                    <button
+                      type="button"
+                      onClick={() => setPurchasesShown((count) => count + 10)}
+                      className="w-full p-2 text-center text-xs font-semibold text-brand-700"
+                    >
+                      Show more
+                    </button>
+                  )}
+                </div>
+              )}
+            </CardContent>
+          </Card>
 
           <Card>
             <CardHeader>
@@ -255,7 +381,7 @@ function StockDetailContent() {
                               )}
                             >
                               {positive ? '+' : ''}
-                              {formatQty(movement.qtyBase)} base
+                              {formatBaseQty(movement.qtyBase, product)}
                             </p>
                           </div>
                           <p className="mt-0.5 text-[10px] text-muted">
@@ -280,7 +406,7 @@ function StockDetailContent() {
         <div className="space-y-4">
           <Card>
             <CardHeader>
-              <CardTitle>Selling units</CardTitle>
+              <CardTitle>Packaging and prices</CardTitle>
             </CardHeader>
             <CardContent>
               <div className="space-y-2">
@@ -292,7 +418,7 @@ function StockDetailContent() {
                     <div>
                       <p className="text-xs font-semibold text-ink">{choice.unitName}</p>
                       <p className="text-[10px] text-muted">
-                        1 {choice.unitSymbol} = {formatQty(choice.factor)} base
+                        {choice.isBase ? 'Stock is counted in this unit' : packagingLabel(choice, product)}
                       </p>
                     </div>
                     <div className="text-right">
@@ -307,9 +433,9 @@ function StockDetailContent() {
             </CardContent>
           </Card>
 
-          <PriceHistory productId={product.id} refreshKey={historyVersion} />
+          <PriceHistory product={product} refreshKey={historyVersion} />
 
-          <ProductBatches productId={product.id} refreshKey={historyVersion} />
+          <ProductBatches product={product} refreshKey={historyVersion} />
 
           <Card>
             <CardHeader>
@@ -319,6 +445,10 @@ function StockDetailContent() {
               <div className="flex justify-between border-b border-line/70 py-1.5">
                 <span className="text-muted">Base unit</span>
                 <span className="font-semibold text-ink">{product.baseUnitName ?? '—'}</span>
+              </div>
+              <div className="flex justify-between border-b border-line/70 py-1.5">
+                <span className="text-muted">Category</span>
+                <span className="font-semibold text-ink">{product.categoryName ?? '—'}</span>
               </div>
               {product.segment && (
                 <div className="flex justify-between border-b border-line/70 py-1.5">
@@ -333,12 +463,14 @@ function StockDetailContent() {
                 </div>
               )}
               <div className="flex justify-between border-b border-line/70 py-1.5">
-                <span className="text-muted">Cost per base</span>
-                <span className="numeric font-semibold text-ink">{formatTZS(product.costPerBase)}</span>
+                <span className="text-muted">Average cost per {summary.primary.unitSymbol}</span>
+                <span className="numeric font-semibold text-ink">
+                  {formatCost(Number(product.costPerBase) * summary.primary.factor)}
+                </span>
               </div>
               <div className="flex justify-between border-b border-line/70 py-1.5">
-                <span className="text-muted">Price per base</span>
-                <span className="numeric font-semibold text-ink">{formatTZS(product.pricePerBase)}</span>
+                <span className="text-muted">Selling price per {summary.primary.unitSymbol}</span>
+                <span className="numeric font-semibold text-ink">{formatTZS(summary.primary.pricePerUnit)}</span>
               </div>
               <div className="flex justify-between border-b border-line/70 py-1.5">
                 <span className="text-muted">Expiry</span>
@@ -373,6 +505,8 @@ function StockDetailContent() {
         open={adjustOpen}
         onOpenChange={setAdjustOpen}
       />
+      <EditProductDialog product={product} open={editOpen} onOpenChange={setEditOpen} />
+      <PurchaseReceiptDialog purchaseId={receiptId} onClose={() => setReceiptId(null)} saved={false} />
       <PriceEditDialog
         product={product}
         open={priceOpen}

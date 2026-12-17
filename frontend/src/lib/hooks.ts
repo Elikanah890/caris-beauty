@@ -79,7 +79,7 @@ export function useCatalog() {
 
 export function useSnapshot(): ReportSnapshot | undefined {
   return useLiveQuery(async () => {
-    const [businessRows, sales, saleItems, payments, expenses, products, movements, users, customers, categories, purchases, purchaseItems, saleReturns, purchaseReturns] =
+    const [businessRows, sales, saleItems, payments, expenses, products, movements, users, customers, categories, purchases, purchaseItems, saleReturns, purchaseReturns, suppliers, units, productUnits] =
       await Promise.all([
         db.business.toArray(),
         db.sales.toArray(),
@@ -94,7 +94,10 @@ export function useSnapshot(): ReportSnapshot | undefined {
         db.purchases.toArray(),
         db.purchase_items.toArray(),
         db.sale_returns.toArray(),
-        db.purchase_returns.toArray()
+        db.purchase_returns.toArray(),
+        db.suppliers.toArray(),
+        db.units.toArray(),
+        db.product_units.toArray()
       ]);
     const business: Business | undefined = businessRows.sort((a, b) =>
       String(a.createdAt).localeCompare(String(b.createdAt))
@@ -113,7 +116,10 @@ export function useSnapshot(): ReportSnapshot | undefined {
       purchases: purchases as Purchase[],
       purchaseItems,
       saleReturns,
-      purchaseReturns
+      purchaseReturns,
+      suppliers,
+      units,
+      productUnits
     };
   }, []);
 }

@@ -32,6 +32,7 @@ import { useCartStore, cartTotals } from '@/store/cart-store';
 import { db } from '@/lib/db';
 import { defaultChoice, stockDisplay } from '@/lib/pricing';
 import { formatDate, formatQty, formatTZS } from '@/lib/format';
+import { productLabel } from '@/lib/packaging';
 import { can } from '@/lib/permissions';
 import { t } from '@/lib/strings';
 import { cn } from '@/lib/utils';
@@ -72,7 +73,7 @@ function ProductCard({
       </div>
 
       <div className="min-w-0 flex-1">
-        <p className="truncate text-xs font-semibold text-ink">{product.name}</p>
+        <p className="truncate text-xs font-semibold text-ink">{productLabel(product)}</p>
         <p className="mt-0.5 text-[10px] text-muted">
           {product.sku ? `SKU ${product.sku}` : product.barcode ?? 'Tap to choose unit'}
           {product.expiryDate ? ` · exp ${formatDate(product.expiryDate, { day: '2-digit', month: 'short' })}` : ''}
@@ -99,7 +100,7 @@ function ProductCard({
             }
           }}
           className="flex h-8 w-8 items-center justify-center rounded-xl bg-brand-500 text-white shadow-sm transition hover:bg-brand-600 active:scale-95"
-          aria-label={`Add ${product.name}`}
+          aria-label={`Add ${productLabel(product)}`}
         >
           <Plus size={15} />
         </span>
@@ -167,7 +168,7 @@ function PosContent() {
       if (categoryId && product.categoryId !== categoryId) return false;
       if (!term) return true;
       return (
-        product.name.toLowerCase().includes(term) ||
+        productLabel(product).toLowerCase().includes(term) ||
         (product.sku ?? '').toLowerCase().includes(term) ||
         (product.barcode ?? '').toLowerCase().includes(term)
       );
@@ -252,7 +253,7 @@ function PosContent() {
                         className="flex w-full items-center justify-between gap-3 px-3 py-2 text-left transition hover:bg-cream"
                       >
                         <span className="min-w-0 truncate text-xs font-medium text-ink">
-                          {product.name}
+                          {productLabel(product)}
                         </span>
                         <span className="shrink-0 text-[10px] text-muted">
                           {product.sku ?? product.barcode ?? ''}

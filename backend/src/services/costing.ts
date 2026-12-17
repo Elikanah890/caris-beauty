@@ -1,5 +1,6 @@
 import type { Db } from '../db';
 import { writeAudit } from '../lib/audit';
+import { roundUnitCost } from '../lib/money';
 
 export async function recomputeProductCostFromBatches(
   trx: Db,
@@ -26,7 +27,7 @@ export async function recomputeProductCostFromBatches(
   const remainingValue = Number(totals?.value ?? 0);
   if (remainingQty <= 0) return null;
 
-  const newCost = Math.round(remainingValue / remainingQty);
+  const newCost = roundUnitCost(remainingValue / remainingQty);
   const currentCost = Number(product.cost_per_base);
   if (newCost === currentCost) return newCost;
 

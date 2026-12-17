@@ -1,6 +1,6 @@
 'use client';
 
-import { useEffect, useState } from 'react';
+import { useEffect, useRef, useState } from 'react';
 import { useLiveQuery } from 'dexie-react-hooks';
 import { Loader2, PencilLine } from 'lucide-react';
 import { Dialog } from '@/components/ui/dialog';
@@ -10,7 +10,9 @@ import { toast } from '@/components/ui/toast';
 import { db } from '@/lib/db';
 import { apiRequest } from '@/lib/api';
 import { pullAll } from '@/lib/sync';
-import { formatTZS } from '@/lib/format';
+import { formatCost, formatTZS } from '@/lib/format';
+import { packagingLabel } from '@/lib/packaging';
+import { defaultChoice, roundUnitCost } from '@/lib/pricing';
 import type { CatalogProduct } from '@/lib/hooks';
 import type { Product } from '@/lib/types';
 
@@ -30,27 +32,35 @@ export function PriceEditDialog({
     [product.id]
   );
   const [pricePerBase, setPricePerBase] = useState('');
-  const [costPerBase, setCostPerBase] = useState('');
+  // Cost is shown per kg / L / piece: per gram it is a fraction of a shilling.
+  const costUnit = defaultChoice(product.choices);
+  const currentCost = Number((Number(product.costPerBase) * costUnit.factor).toFixed(2));
+  const [costPerUnit, setCostPerUnit] = useState('');
   const [unitPrices, setUnitPrices] = useState<Record<string, string>>({});
   const [reason, setReason] = useState('');
   const [error, setError] = useState<string | null>(null);
   const [saving, setSaving] = useState(false);
 
+  // Fill the form once per opening: a background sync must not wipe what is being typed.
+  // Holds the cost the form was filled with; null until then.
+  const filledCost = useRef<number | null>(null);
   useEffect(() => {
-    if (!open) return;
+    if (!open) filledCost.current = null;
+    if (!open || !conversions || filledCost.current !== null) return;
+    filledCost.current = currentCost;
     setPricePerBase(String(product.pricePerBase));
-    setCostPerBase(String(product.costPerBase));
+    setCostPerUnit(String(currentCost));
     setReason('');
     setError(null);
     const next: Record<string, string> = {};
-    for (const conversion of conversions ?? []) {
+    for (const conversion of conversions) {
       next[conversion.unitId] =
         conversion.priceOverride === null || conversion.priceOverride === undefined
           ? ''
           : String(conversion.priceOverride);
     }
     setUnitPrices(next);
-  }, [open, product.pricePerBase, product.costPerBase, conversions]);
+  }, [open, product.pricePerBase, currentCost, conversions]);
 
   const unitRows = (conversions ?? []).map((conversion) => {
     const choice = product.choices.find((entry) => entry.unitId === conversion.unitId);
@@ -58,7 +68,7 @@ export function PriceEditDialog({
       unitId: conversion.unitId,
       unitName: choice?.unitName ?? conversion.unitName ?? 'Unit',
       unitSymbol: choice?.unitSymbol ?? conversion.unitSymbol ?? '',
-      factor: Number(conversion.factor),
+      label: choice ? packagingLabel(choice, product) : '',
       currentOverride: conversion.priceOverride
     };
   });
@@ -71,13 +81,13 @@ export function PriceEditDialog({
     }
 
     const price = Number(pricePerBase);
-    const cost = Number(costPerBase);
+    const cost = Number(costPerUnit);
     if (!pricePerBase.trim() || !Number.isInteger(price) || price < 0) {
       setError('Enter a valid selling price (whole TZS, 0 or more).');
       return;
     }
-    if (!costPerBase.trim() || !Number.isInteger(cost) || cost < 0) {
-      setError('Enter a valid purchase cost (whole TZS, 0 or more).');
+    if (!costPerUnit.trim() || !Number.isFinite(cost) || cost < 0) {
+      setError('Enter a valid purchase cost (0 or more).');
       return;
     }
 
@@ -102,7 +112,8 @@ export function PriceEditDialog({
         method: 'PATCH',
         body: {
           pricePerBase: price,
-          costPerBase: cost,
+          // Untouched cost is left out, so rounding for display never changes it.
+          ...(cost === filledCost.current ? {} : { costPerBase: roundUnitCost(cost / costUnit.factor) }),
           unitPrices: unitPayload,
           reason: reason.trim() || null
         }
@@ -141,16 +152,16 @@ export function PriceEditDialog({
             <p className="mt-1 text-[10px] text-muted">Current: {formatTZS(product.pricePerBase)}</p>
           </div>
           <div>
-            <Label htmlFor="price-cost">Purchase cost per {product.baseUnitSymbol ?? 'base'}</Label>
+            <Label htmlFor="price-cost">Purchase cost per {costUnit.unitSymbol}</Label>
             <Input
               id="price-cost"
               type="number"
               min={0}
-              step={1}
-              value={costPerBase}
-              onChange={(event) => setCostPerBase(event.target.value)}
+              step="any"
+              value={costPerUnit}
+              onChange={(event) => setCostPerUnit(event.target.value)}
             />
-            <p className="mt-1 text-[10px] text-muted">Current: {formatTZS(product.costPerBase)}</p>
+            <p className="mt-1 text-[10px] text-muted">Current: {formatCost(currentCost)}</p>
           </div>
         </div>
 
@@ -158,7 +169,7 @@ export function PriceEditDialog({
           <div>
             <p className="text-xs font-semibold text-ink">Selling unit prices</p>
             <p className="mt-0.5 text-[10px] text-muted">
-              Leave blank to use the base price × unit factor. Set a value only when this unit has its own price.
+              Leave blank to calculate it from the {product.baseUnitSymbol ?? 'base'} price. Set a value when this unit has its own price.
             </p>
             <div className="mt-2 space-y-2">
               {unitRows.map((row) => (
@@ -168,7 +179,7 @@ export function PriceEditDialog({
                       {row.unitName} ({row.unitSymbol})
                     </p>
                     <p className="text-[10px] text-muted">
-                      1 {row.unitSymbol} = {row.factor} base · current{' '}
+                      {row.label} · current{' '}
                       {row.currentOverride === null || row.currentOverride === undefined
                         ? 'automatic'
                         : formatTZS(row.currentOverride)}

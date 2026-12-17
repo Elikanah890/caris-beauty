@@ -114,14 +114,14 @@ export function customerDebts(
   const lateSales = new Set<string>();
   const cutoff = now.getTime() - 30 * DAY_MS;
 
+  // Only credit is owed. Cash or mobile money on a sale paid for that sale, so it
+  // must never reduce what the customer owes on another one.
   for (const payment of snapshot.payments) {
-    if (payment.isReversed) continue;
+    if (payment.isReversed || payment.tender !== 'credit') continue;
     const sale = sales.get(payment.saleId);
     if (!sale || sale.status !== 'completed' || !sale.customerId) continue;
 
-    const current = balances.get(sale.customerId) ?? 0;
-    const signed = payment.tender === 'credit' ? Number(payment.amount) : -Number(payment.amount);
-    balances.set(sale.customerId, current + signed);
+    balances.set(sale.customerId, (balances.get(sale.customerId) ?? 0) + Number(payment.amount));
 
     if (new Date(sale.soldAt).getTime() < cutoff) lateSales.add(sale.id);
   }

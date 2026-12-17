@@ -18,7 +18,7 @@ import {
 } from 'lucide-react';
 import { PageHeader, EmptyState } from '@/components/ui/misc';
 import { Button } from '@/components/ui/button';
-import { Input } from '@/components/ui/input';
+import { Input, Select } from '@/components/ui/input';
 import { Badge } from '@/components/ui/badge';
 import { Card, CardContent } from '@/components/ui/card';
 import { PermissionGate } from '@/components/permission-gate';
@@ -30,12 +30,22 @@ import {
 import { useCatalog, type CatalogProduct } from '@/lib/hooks';
 import { useAuthStore } from '@/store/auth-store';
 import { can } from '@/lib/permissions';
-import { defaultChoice, stockDisplay } from '@/lib/pricing';
+import { lineCost } from '@/lib/pricing';
+import { formatBaseQty, packagingLabel, packBreakdown, productLabel } from '@/lib/packaging';
+import { filterProducts, productSegments } from '@/lib/product-filter';
 import { formatQty, formatTZS } from '@/lib/format';
 import { t } from '@/lib/strings';
 import { cn } from '@/lib/utils';
 
 type Filter = 'all' | 'low' | 'out';
+
+/** "1 bag = 50 kg", for products that come in packs. */
+function packagingSummary(product: CatalogProduct): string | null {
+  const packs = product.choices.filter(
+    (choice) => !choice.isBase && choice.unitName !== 'kilogram' && choice.unitName !== 'litre'
+  );
+  return packs.length ? packs.map((choice) => packagingLabel(choice, product)).join(' · ') : null;
+}
 
 function StockContent() {
   const router = useRouter();
@@ -43,6 +53,8 @@ function StockContent() {
   const catalog = useCatalog();
   const [search, setSearch] = useState('');
   const [filter, setFilter] = useState<Filter>('all');
+  const [categoryId, setCategoryId] = useState('');
+  const [segment, setSegment] = useState('');
   const [createOpen, setCreateOpen] = useState(false);
   const [stockInProduct, setStockInProduct] = useState<CatalogProduct | null>(null);
   const [adjustProduct, setAdjustProduct] = useState<CatalogProduct | null>(null);
@@ -57,22 +69,21 @@ function StockContent() {
 
   const filtered = useMemo(() => {
     if (!catalog) return [];
-    const term = search.trim().toLowerCase();
-    return catalog.products.filter((product) => {
+    return filterProducts(catalog.products, { search, categoryId, segment }).filter((product) => {
       if (!product.isActive) return false;
-      if (term && !`${product.name} ${product.sku ?? ''} ${product.barcode ?? ''}`.toLowerCase().includes(term)) {
-        return false;
-      }
       if (filter === 'low' && product.stockBase > product.reorderLevelBase) return false;
       if (filter === 'out' && product.stockBase > 0) return false;
       return true;
     });
-  }, [catalog, search, filter]);
+  }, [catalog, search, filter, categoryId, segment]);
+
+  const segments = useMemo(() => productSegments(catalog?.products ?? []), [catalog]);
+  const narrowed = Boolean(search || categoryId || segment || filter !== 'all');
 
   const totals = useMemo(() => {
     const products = catalog?.products ?? [];
     const stockValue = products.reduce(
-      (sum, product) => sum + Math.max(0, product.stockBase) * Number(product.costPerBase),
+      (sum, product) => sum + lineCost(Math.max(0, product.stockBase), product.costPerBase),
       0
     );
     return {
@@ -183,6 +194,37 @@ function StockContent() {
           </div>
         </div>
 
+        <div className="flex gap-2 border-b border-line px-3.5 py-2.5">
+          <Select
+            value={categoryId}
+            aria-label="Category"
+            className="h-9 min-w-0 flex-1 py-1 text-xs sm:max-w-[200px]"
+            onChange={(event) => setCategoryId(event.target.value)}
+          >
+            <option value="">All categories</option>
+            {(catalog?.categories ?? []).map((category) => (
+              <option key={category.id} value={category.id}>
+                {category.name}
+              </option>
+            ))}
+          </Select>
+          {segments.length > 0 && (
+            <Select
+              value={segment}
+              aria-label="Segment"
+              className="h-9 min-w-0 flex-1 py-1 text-xs sm:max-w-[200px]"
+              onChange={(event) => setSegment(event.target.value)}
+            >
+              <option value="">All segments</option>
+              {segments.map((entry) => (
+                <option key={entry} value={entry}>
+                  {entry}
+                </option>
+              ))}
+            </Select>
+          )}
+        </div>
+
         {!catalog ? (
           <div className="space-y-2 p-4">
             {[0, 1, 2, 3].map((index) => (
@@ -191,15 +233,15 @@ function StockContent() {
           </div>
         ) : filtered.length === 0 ? (
           <EmptyState
-            title={search || filter !== 'all' ? 'No products match this view' : t.stock.none}
+            title={narrowed ? 'No products match this view' : t.stock.none}
             description={
-              search || filter !== 'all'
+              narrowed
                 ? 'Try a different search or filter.'
                 : 'Add a product to start tracking stock.'
             }
             icon={<Boxes size={22} />}
             action={
-              user?.role === 'owner' && !search && filter === 'all' ? (
+              user?.role === 'owner' && !narrowed ? (
                 <Button onClick={() => setCreateOpen(true)}>
                   <Plus size={15} /> Add product
                 </Button>
@@ -222,8 +264,6 @@ function StockContent() {
                 </thead>
                 <tbody>
                   {filtered.map((product) => {
-                    const primary = defaultChoice(product.choices);
-                    const stock = stockDisplay(product.stockBase, primary);
                     const isOut = product.stockBase <= 0;
                     const isLow = product.stockBase <= product.reorderLevelBase;
                     return (
@@ -234,19 +274,27 @@ function StockContent() {
                               <Package size={16} />
                             </span>
                             <span>
-                              <span className="block text-xs font-semibold text-ink">{product.name}</span>
+                              <span className="block text-xs font-semibold text-ink">{productLabel(product)}</span>
                               <span className="block text-[10px] text-muted">
-                                {product.sku ?? product.barcode ?? 'No SKU'}
+                                {packagingSummary(product) ?? product.sku ?? product.barcode ?? 'No SKU'}
                               </span>
                             </span>
                           </Link>
                         </td>
-                        <td className="text-xs text-muted">{product.categoryName ?? '—'}</td>
+                        <td className="text-xs text-muted">
+                          {product.categoryName ?? '—'}
+                          {product.segment && <span className="block text-[10px]">{product.segment}</span>}
+                        </td>
                         <td className="numeric text-right text-xs font-semibold text-ink">
-                          {formatQty(stock)} {primary.unitSymbol}
+                          {formatBaseQty(product.stockBase, product)}
+                          {packBreakdown(product.stockBase, product) && (
+                            <span className="block text-[10px] font-normal text-muted">
+                              = {packBreakdown(product.stockBase, product)}
+                            </span>
+                          )}
                         </td>
                         <td className="numeric text-right text-xs text-muted">
-                          {formatTZS(Math.max(0, product.stockBase) * Number(product.costPerBase))}
+                          {formatTZS(lineCost(Math.max(0, product.stockBase), product.costPerBase))}
                         </td>
                         <td>
                           <Badge variant={isOut ? 'danger' : isLow ? 'warning' : 'success'}>
@@ -290,8 +338,6 @@ function StockContent() {
 
             <div className="divide-y divide-line/70 md:hidden">
               {filtered.map((product) => {
-                const primary = defaultChoice(product.choices);
-                const stock = stockDisplay(product.stockBase, primary);
                 const isOut = product.stockBase <= 0;
                 const isLow = product.stockBase <= product.reorderLevelBase;
                 return (
@@ -301,9 +347,9 @@ function StockContent() {
                         <Package size={17} />
                       </span>
                       <Link href={`/stock/${product.id}`} className="min-w-0 flex-1">
-                        <p className="truncate text-xs font-semibold text-ink">{product.name}</p>
+                        <p className="truncate text-xs font-semibold text-ink">{productLabel(product)}</p>
                         <p className="text-[10px] text-muted">
-                          {product.categoryName ?? 'Uncategorised'}
+                          {[product.categoryName ?? 'Uncategorised', product.segment].filter(Boolean).join(' · ')}
                         </p>
                       </Link>
                       <Badge variant={isOut ? 'danger' : isLow ? 'warning' : 'success'}>
@@ -313,10 +359,16 @@ function StockContent() {
                     <div className="mt-2 flex items-center justify-between pl-[52px]">
                       <div>
                         <p className="numeric text-sm font-semibold text-ink">
-                          {formatQty(stock)} <span className="text-[10px] font-normal text-muted">{primary.unitSymbol}</span>
+                          {formatBaseQty(product.stockBase, product)}
+                          {packBreakdown(product.stockBase, product) && (
+                            <span className="text-[10px] font-normal text-muted">
+                              {' '}
+                              = {packBreakdown(product.stockBase, product)}
+                            </span>
+                          )}
                         </p>
                         <p className="text-[10px] text-muted">
-                          {formatTZS(Math.max(0, product.stockBase) * Number(product.costPerBase))} value
+                          {formatTZS(lineCost(Math.max(0, product.stockBase), product.costPerBase))} value
                         </p>
                       </div>
                       <div className="flex gap-1">

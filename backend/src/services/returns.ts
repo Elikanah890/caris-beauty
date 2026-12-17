@@ -2,6 +2,7 @@ import type { Db } from '../db';
 import { badRequest, conflict, notFound } from '../lib/errors';
 import { writeAudit } from '../lib/audit';
 import { uuid } from '../lib/ids';
+import { lineCost } from '../lib/money';
 import { camelize } from '../lib/case';
 import { getStock } from './stock';
 import { recomputeProductCostFromBatches } from './costing';
@@ -210,7 +211,7 @@ export async function createPurchaseReturn(trx: Db, user: AuthUser, purchaseId: 
   }
 
   const unitCost = Number(batch?.unit_cost ?? item.actual_cost_per_base ?? item.cost_per_base);
-  const creditAmount = qtyBase * unitCost;
+  const creditAmount = lineCost(qtyBase, unitCost);
 
   const rows = (await trx('purchase_returns')
     .insert({

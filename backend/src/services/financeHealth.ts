@@ -69,7 +69,7 @@ export async function getFinanceHealth() {
       'pi.purchase_id',
       'p.id'
     )
-    .whereRaw('COALESCE(pi.actual, p.total_cost) <> (p.total_cost + p.extra_cost_total)')
+    .whereRaw('COALESCE(pi.actual, p.total_cost) <> GREATEST(0, p.total_cost + p.extra_cost_total - p.discount)')
     .count<{ count: string }[]>({ count: '*' })
     .first()) as { count: string } | undefined;
   checks.push({

@@ -44,7 +44,7 @@ export async function getSummary(range: Range) {
   completedSales(cogsQuery);
   cogsQuery.whereBetween('s.sold_at', [range.from, range.to]);
   const cogsRow = (await cogsQuery
-    .select(db.raw('COALESCE(SUM(si.qty_base * si.cost_per_base), 0)::bigint as cogs'))
+    .select(db.raw('COALESCE(SUM(ROUND(si.qty_base * si.cost_per_base)), 0)::bigint as cogs'))
     .first()) as { cogs: number };
 
   const expenseRow = (await db('expenses')
@@ -66,7 +66,7 @@ export async function getSummary(range: Range) {
     .where('movement_type', 'adjustment')
     .where('qty_base', '<', 0)
     .whereBetween('created_at', [range.from, range.to])
-    .select(db.raw('COALESCE(SUM(ABS(qty_base) * COALESCE(unit_cost, 0)), 0)::bigint as losses'))
+    .select(db.raw('COALESCE(SUM(ROUND(ABS(qty_base) * COALESCE(unit_cost, 0))), 0)::bigint as losses'))
     .first()) as { losses: string | number } | undefined;
 
   const returnRows = (await db('sale_returns')
@@ -74,7 +74,7 @@ export async function getSummary(range: Range) {
     .select(
       db.raw('COUNT(*)::int as count'),
       db.raw('COALESCE(SUM(refund_amount), 0)::bigint as refund_total'),
-      db.raw('COALESCE(SUM(CASE WHEN restocked THEN qty_base * cost_per_base ELSE 0 END), 0)::bigint as cogs_reversed')
+      db.raw('COALESCE(SUM(CASE WHEN restocked THEN ROUND(qty_base * cost_per_base) ELSE 0 END), 0)::bigint as cogs_reversed')
     )
     .first()) as { count: number; refund_total: string | number; cogs_reversed: string | number } | undefined;
 
@@ -137,7 +137,7 @@ export async function getTopProducts(range: Range, limit: number, by: 'qty' | 'r
       'product_id',
       db.raw('COALESCE(SUM(qty_base), 0)::bigint as qty_base'),
       db.raw('COALESCE(SUM(refund_amount), 0)::bigint as revenue'),
-      db.raw('COALESCE(SUM(CASE WHEN restocked THEN qty_base * cost_per_base ELSE 0 END), 0)::bigint as cogs')
+      db.raw('COALESCE(SUM(CASE WHEN restocked THEN ROUND(qty_base * cost_per_base) ELSE 0 END), 0)::bigint as cogs')
     )) as Array<{ product_id: string | null; qty_base: number; revenue: number; cogs: number }>;
   const returnByProduct = new Map(returns.map((row) => [row.product_id, row]));
   for (const row of mapped) {
@@ -242,7 +242,7 @@ export async function getShrinkage(range: Range) {
       'reason',
       db.raw('COUNT(*)::int as count'),
       db.raw('COALESCE(SUM(qty_base), 0)::bigint as qty_base'),
-      db.raw('COALESCE(SUM(qty_base * COALESCE(unit_cost, 0)), 0)::bigint as value')
+      db.raw('COALESCE(SUM(ROUND(qty_base * COALESCE(unit_cost, 0))), 0)::bigint as value')
     )) as Array<{ reason: string; count: number; qty_base: number; value: number }>;
   return rows.map((r) => ({
     reason: r.reason,
@@ -461,7 +461,7 @@ export async function getProductProfit(range: Range, limit = 100): Promise<Produ
       db.raw('MAX(si.product_name) as product_name'),
       db.raw('COALESCE(SUM(si.qty_base), 0)::bigint as qty_base'),
       db.raw('COALESCE(SUM(si.line_total), 0)::bigint as revenue'),
-      db.raw('COALESCE(SUM(si.qty_base * si.cost_per_base), 0)::bigint as cogs'),
+      db.raw('COALESCE(SUM(ROUND(si.qty_base * si.cost_per_base)), 0)::bigint as cogs'),
       db.raw('COUNT(DISTINCT si.sale_id)::int as sale_count')
     )) as Record<string, unknown>[];
 
@@ -487,7 +487,7 @@ export async function getProductProfit(range: Range, limit = 100): Promise<Produ
       db.raw('MAX(product_name) as product_name'),
       db.raw('COALESCE(SUM(qty_base), 0)::bigint as qty_base'),
       db.raw('COALESCE(SUM(refund_amount), 0)::bigint as revenue'),
-      db.raw('COALESCE(SUM(CASE WHEN restocked THEN qty_base * cost_per_base ELSE 0 END), 0)::bigint as cogs')
+      db.raw('COALESCE(SUM(CASE WHEN restocked THEN ROUND(qty_base * cost_per_base) ELSE 0 END), 0)::bigint as cogs')
     )) as Record<string, unknown>[];
 
   for (const row of returns) {
@@ -529,6 +529,18 @@ export async function getStockValuation() {
     .leftJoin('units as u', 'u.id', 'p.base_unit_id')
     .leftJoin('categories as c', 'c.id', 'p.category_id')
     .leftJoin(stockSub, 'sm.product_id', 'p.id')
+    // Goods tracked in grams or millilitres are priced per kilogram or litre.
+    .leftJoin(
+      db('product_units as pu')
+        .join('units as bulk', 'bulk.id', 'pu.unit_id')
+        .whereIn('bulk.name', ['kilogram', 'litre'])
+        .whereNotNull('pu.price_override')
+        .select('pu.product_id', db.raw('pu.price_override::numeric / pu.factor as price'))
+        .as('bulk_price'),
+      (join) => {
+        join.on('bulk_price.product_id', 'p.id').andOnIn('u.name', ['gram', 'millilitre']);
+      }
+    )
     .whereNull('p.deleted_at')
     .where('p.is_active', true)
     .select(
@@ -538,7 +550,7 @@ export async function getStockValuation() {
       'p.segment',
       'p.variant',
       'p.cost_per_base',
-      'p.price_per_base',
+      db.raw('COALESCE(bulk_price.price, p.price_per_base) as price_per_base'),
       'p.reorder_level_base',
       db.raw('u.symbol as base_unit_symbol'),
       db.raw('c.name as category_name'),
@@ -553,9 +565,9 @@ export async function getStockValuation() {
     return {
       ...camelize<Record<string, unknown>>(row),
       stockBase: stock,
-      stockValue: Math.max(0, stock) * cost,
-      retailValue: Math.max(0, stock) * price,
-      potentialProfit: Math.max(0, stock) * Math.max(0, price - cost)
+      stockValue: Math.round(Math.max(0, stock) * cost),
+      retailValue: Math.round(Math.max(0, stock) * price),
+      potentialProfit: Math.round(Math.max(0, stock) * Math.max(0, price - cost))
     };
   });
 
@@ -580,19 +592,26 @@ export async function getPurchaseReport(range: Range) {
     .select(
       'p.id',
       'p.total_cost',
+      'p.discount',
       'p.transport_cost',
       'p.loading_cost',
       'p.other_cost',
       'p.extra_cost_total',
+      'p.paid_via',
+      'p.amount_paid',
       'p.purchased_at',
       'p.reference',
-      's.name as supplier_name'
+      's.name as supplier_name',
+      db.raw(
+        '(SELECT COALESCE(SUM(credit_amount), 0) FROM purchase_returns pr WHERE pr.purchase_id = p.id) as returned'
+      )
     )
     .orderBy('p.purchased_at', 'desc')) as Record<string, unknown>[];
 
   const summary = rows.reduce<{
     purchaseCount: number;
     goodsCost: number;
+    discount: number;
     transportCost: number;
     loadingCost: number;
     otherCost: number;
@@ -601,6 +620,7 @@ export async function getPurchaseReport(range: Range) {
     (sum, row) => ({
       purchaseCount: sum.purchaseCount + 1,
       goodsCost: sum.goodsCost + Number(row.total_cost ?? 0),
+      discount: sum.discount + Number(row.discount ?? 0),
       transportCost: sum.transportCost + Number(row.transport_cost ?? 0),
       loadingCost: sum.loadingCost + Number(row.loading_cost ?? 0),
       otherCost: sum.otherCost + Number(row.other_cost ?? 0),
@@ -609,6 +629,7 @@ export async function getPurchaseReport(range: Range) {
     {
       purchaseCount: 0,
       goodsCost: 0,
+      discount: 0,
       transportCost: 0,
       loadingCost: 0,
       otherCost: 0,
@@ -626,12 +647,28 @@ export async function getPurchaseReport(range: Range) {
   const returnsCount = Number(returnRow?.count ?? 0);
   const returnsTotal = Number(returnRow?.total ?? 0);
 
-  const bySupplier = new Map<string, { supplier: string; purchases: number; landedCost: number }>();
+  const bySupplier = new Map<
+    string,
+    { supplier: string; purchases: number; landedCost: number; amountPaid: number; outstanding: number }
+  >();
   for (const row of rows) {
     const key = (row.supplier_name as string) ?? 'No supplier';
-    const group = bySupplier.get(key) ?? { supplier: key, purchases: 0, landedCost: 0 };
+    const group = bySupplier.get(key) ?? {
+      supplier: key,
+      purchases: 0,
+      landedCost: 0,
+      amountPaid: 0,
+      outstanding: 0
+    };
+    const landed =
+      Number(row.total_cost ?? 0) + Number(row.extra_cost_total ?? 0) - Number(row.discount ?? 0);
+    const paid = Number(row.amount_paid ?? 0);
     group.purchases += 1;
-    group.landedCost += Number(row.total_cost ?? 0) + Number(row.extra_cost_total ?? 0);
+    group.landedCost += landed;
+    group.amountPaid += paid;
+    // Without a payment method the payment was never recorded, so nothing is
+    // known to be owed (older purchases and quick stock-ins).
+    if (row.paid_via) group.outstanding += Math.max(0, landed - Number(row.returned ?? 0) - paid);
     bySupplier.set(key, group);
   }
 
@@ -639,10 +676,11 @@ export async function getPurchaseReport(range: Range) {
     from: range.from.toISOString(),
     to: range.to.toISOString(),
     ...summary,
-    landedCost: summary.goodsCost + summary.extraCostTotal,
+    landedCost: Math.max(0, summary.goodsCost + summary.extraCostTotal - summary.discount),
     returnsCount,
     returnsTotal,
-    netLandedCost: summary.goodsCost + summary.extraCostTotal - returnsTotal,
+    outstanding: [...bySupplier.values()].reduce((sum, row) => sum + row.outstanding, 0),
+    netLandedCost: Math.max(0, summary.goodsCost + summary.extraCostTotal - summary.discount - returnsTotal),
     bySupplier: [...bySupplier.values()].sort((a, b) => b.landedCost - a.landedCost)
   };
 }
@@ -659,7 +697,7 @@ export async function getLossReport(range: Range) {
       'm.reason as reason_key',
       db.raw('COUNT(*)::int as count'),
       db.raw('COALESCE(SUM(ABS(m.qty_base)), 0)::bigint as qty_base'),
-      db.raw('COALESCE(SUM(ABS(m.qty_base) * COALESCE(m.unit_cost, 0)), 0)::bigint as value')
+      db.raw('COALESCE(SUM(ROUND(ABS(m.qty_base) * COALESCE(m.unit_cost, 0))), 0)::bigint as value')
     )) as Array<{ reason: string | null; count: number; qty_base: number; value: number }>;
 
   const byReason = rows.map((row) => ({

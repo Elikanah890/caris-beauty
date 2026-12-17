@@ -306,6 +306,7 @@ describe('offline reports', () => {
           productName: 'Sugar',
           qtyBase: 1,
           refundAmount: 1000,
+          refundTotal: 1000,
           costPerBase: 550,
           restocked: true,
           refundVia: 'cash' as const,

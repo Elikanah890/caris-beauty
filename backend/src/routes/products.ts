@@ -4,6 +4,7 @@ import { db } from '../db';
 import { asyncHandler, badRequest, conflict, notFound } from '../lib/errors';
 import { camelize } from '../lib/case';
 import { writeAudit } from '../lib/audit';
+import { roundUnitCost } from '../lib/money';
 import { authRequired, requireOwner, requirePermission, requireAnyPermission } from '../middleware/auth';
 import { validateBody, validateQuery } from '../middleware/validate';
 import { getProduct, getStock } from '../services/stock';
@@ -29,7 +30,7 @@ const productSchema = z.object({
   segment: z.string().max(80).nullable().optional(),
   variant: z.string().max(120).nullable().optional(),
   baseUnitId: z.string().uuid(),
-  costPerBase: z.coerce.number().int().min(0),
+  costPerBase: z.coerce.number().min(0),
   pricePerBase: z.coerce.number().int().min(0),
   reorderLevelBase: z.coerce.number().int().min(0).optional(),
   expiryDate: z.string().regex(/^\d{4}-\d{2}-\d{2}$/).nullable().optional(),
@@ -44,7 +45,7 @@ const updateSchema = productSchema.partial().extend({
 const priceUpdateSchema = z
   .object({
     pricePerBase: z.coerce.number().int().min(0).optional(),
-    costPerBase: z.coerce.number().int().min(0).optional(),
+    costPerBase: z.coerce.number().min(0).optional(),
     unitPrices: z
       .array(
         z.object({
@@ -53,7 +54,7 @@ const priceUpdateSchema = z
         })
       )
       .optional(),
-    reason: z.string().max(300).optional()
+    reason: z.string().max(300).nullable().optional()
   })
   .refine(
     (value) =>
@@ -69,10 +70,21 @@ const withStockSchema = z.object({
     supplierId: z.string().uuid().nullable().optional(),
     supplierName: z.string().max(160).nullable().optional(),
     quantity: z.coerce.number().positive('Quantity must be greater than zero'),
-    costPerBase: z.coerce.number().int().min(0),
+    // Quantity and cost may be given per packaging unit (2 bags at 120,000 each)
+    // or, as before, per base unit.
+    unitId: z.string().uuid().optional(),
+    costPerUnit: z.coerce.number().int().min(0).optional(),
+    costPerBase: z.coerce.number().min(0).optional(),
+    reference: z.string().max(80).nullable().optional(),
+    paidVia: z.enum(['cash', 'mpesa', 'tigopesa', 'airtel', 'bank']).nullable().optional(),
+    amountPaid: z.coerce.number().int().min(0).optional(),
     purchaseDate: z.string().optional()
   })
-});
+}).refine(
+  (value) =>
+    value.initialStock.costPerUnit !== undefined || value.initialStock.costPerBase !== undefined,
+  { message: 'Enter the buying cost', path: ['initialStock', 'costPerUnit'] }
+);
 
 const listQuery = z.object({
   q: z.string().max(100).optional(),
@@ -351,6 +363,20 @@ productsRouter.post(
       // No supplier is allowed; the purchase will be recorded without one.
     }
 
+    const stockUnitId = initialStock.unitId ?? input.baseUnitId;
+    const stockFactor =
+      stockUnitId === input.baseUnitId
+        ? 1
+        : input.units?.find((u) => u.unitId === stockUnitId)?.factor;
+    if (!stockFactor) {
+      throw badRequest('Add this packaging to the product first', 'initialStock.unitId');
+    }
+    const initialCostPerBase = roundUnitCost(
+      initialStock.costPerUnit !== undefined
+        ? initialStock.costPerUnit / stockFactor
+        : (initialStock.costPerBase ?? 0)
+    );
+
     const result = await db.transaction(async (trx) => {
       let supplierId = initialStock.supplierId ?? null;
       if (supplierId) {
@@ -372,7 +398,7 @@ productsRouter.post(
           segment: input.segment ?? null,
           variant: input.variant ?? null,
           base_unit_id: input.baseUnitId,
-          cost_per_base: initialStock.costPerBase,
+          cost_per_base: initialCostPerBase,
           price_per_base: input.pricePerBase,
           reorder_level_base: input.reorderLevelBase ?? 0,
           expiry_date: input.expiryDate ?? null,
@@ -396,13 +422,16 @@ productsRouter.post(
         supplierId,
         deviceId: req.auth!.device?.id ?? null,
         purchasedAt: initialStock.purchaseDate,
+        reference: initialStock.reference ?? null,
         notes: 'Initial stock on product creation',
+        paidVia: initialStock.paidVia ?? null,
+        amountPaid: initialStock.amountPaid,
         items: [
           {
             productId: created.id as string,
-            unitId: input.baseUnitId,
+            unitId: stockUnitId,
             qty: initialStock.quantity,
-            qtyBase: Math.round(initialStock.quantity),
+            costPerUnit: initialStock.costPerUnit,
             costPerBase: initialStock.costPerBase
           }
         ]
@@ -416,7 +445,7 @@ productsRouter.post(
         details: {
           name: input.name,
           pricePerBase: input.pricePerBase,
-          costPerBase: initialStock.costPerBase,
+          costPerBase: initialCostPerBase,
           initialStock: initialStock.quantity,
           purchaseId: (purchase as Record<string, unknown>).id
         }
@@ -620,17 +649,36 @@ productsRouter.patch(
         .returning('*')) as Record<string, unknown>[];
 
       if (body.units) {
-        await trx('product_units').where({ product_id: existing.id }).delete();
         const conversions = body.units.filter((u) => u.unitId !== (body.baseUnitId ?? existing.base_unit_id));
+        // Update in place so a unit keeps its id: devices hold copies by id, and
+        // price history points at it. Removed units leave a tombstone for sync.
+        const removed = (await trx('product_units')
+          .where({ product_id: existing.id })
+          .whereNotIn('unit_id', conversions.map((u) => u.unitId))
+          .delete()
+          .returning('id')) as Array<{ id: string }>;
+        if (removed.length) {
+          await trx('sync_deletions')
+            .insert(removed.map((row) => ({ entity: 'product_units', entity_id: row.id })))
+            .onConflict(['entity', 'entity_id'])
+            .merge({ deleted_at: trx.fn.now() });
+        }
         if (conversions.length) {
-          await trx('product_units').insert(
-            conversions.map((u) => ({
-              product_id: existing.id,
-              unit_id: u.unitId,
-              factor: u.factor,
-              price_override: u.priceOverride ?? null
-            }))
-          );
+          await trx('product_units')
+            .insert(
+              conversions.map((u) => ({
+                product_id: existing.id,
+                unit_id: u.unitId,
+                factor: u.factor,
+                price_override: u.priceOverride ?? null
+              }))
+            )
+            .onConflict(['product_id', 'unit_id'])
+            .merge({
+              factor: trx.raw('excluded.factor'),
+              price_override: trx.raw('excluded.price_override'),
+              updated_at: trx.fn.now()
+            });
         }
       }
 

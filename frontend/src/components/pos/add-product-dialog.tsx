@@ -8,6 +8,7 @@ import { Input, Label, Select } from '../ui/input';
 import { Badge } from '../ui/badge';
 import { computeLine, defaultChoice, stockDisplay } from '@/lib/pricing';
 import { formatQty, formatTZS } from '@/lib/format';
+import { productLabel } from '@/lib/packaging';
 import { cn } from '@/lib/utils';
 import { useCartStore } from '@/store/cart-store';
 import type { CatalogProduct } from '@/lib/hooks';
@@ -45,7 +46,7 @@ export function AddProductDialog({
     <Dialog
       open={open}
       onOpenChange={onOpenChange}
-      title={product.name}
+      title={productLabel(product)}
       description={product.categoryName ?? 'Add to current sale'}
       size="sm"
     >

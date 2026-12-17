@@ -1,3 +1,4 @@
+import { lineCost } from './pricing';
 import type { Insight } from './types';
 import { formatTZS, formatQty, eatParts } from './format';
 import {
@@ -200,7 +201,7 @@ export function marginByCategory(
     const name = (categoryId && categories.get(categoryId)) || 'Others';
     const group = groups.get(name) ?? { revenue: 0, cogs: 0 };
     group.revenue += Number(item.lineTotal);
-    group.cogs += Number(item.qtyBase) * Number(item.costPerBase);
+    group.cogs += lineCost(item.qtyBase, item.costPerBase);
     groups.set(name, group);
   }
 

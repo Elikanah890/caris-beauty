@@ -2,7 +2,7 @@
 
 import { create } from 'zustand';
 import type { Product, UnitChoice } from '@/lib/types';
-import { roundTZS } from '@/lib/pricing';
+import { lineCost, roundTZS } from '@/lib/pricing';
 
 export interface CartLine {
   key: string;
@@ -35,7 +35,7 @@ function buildLine(product: Product, choice: UnitChoice, qty: number): CartLine 
     qty,
     qtyBase,
     lineTotal: roundTZS(qty * choice.pricePerUnit),
-    cost: qtyBase * Number(product.costPerBase)
+    cost: lineCost(qtyBase, product.costPerBase)
   };
 }
 

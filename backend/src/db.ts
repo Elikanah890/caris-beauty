@@ -7,6 +7,8 @@ import { connectionStringWithoutSslMode, resolveSslConfig } from './db/ssl';
 preferIpv4();
 
 pg.types.setTypeParser(20, (value: string) => Number(value));
+// NUMERIC: quantities and fractional unit costs.
+pg.types.setTypeParser(1700, (value: string) => Number(value));
 
 export const db: Knex = knex({
   client: 'pg',

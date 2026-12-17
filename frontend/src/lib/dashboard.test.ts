@@ -229,3 +229,42 @@ describe('dashboard helpers', () => {
     expect(overview.top).toEqual([]);
   });
 });
+
+describe('customer debts', () => {
+  const base = { saleItems: [], expenses: [], products: [], movements: [], users: [], customers: [], categories: [] };
+
+  it('does not let cash paid on another sale cancel a debt', () => {
+    const snapshot: ReportSnapshot = {
+      ...base,
+      sales: [
+        sale({ id: 'on-credit', customerId: 'asha', total: 10_000 }),
+        sale({ id: 'in-cash', customerId: 'asha', total: 50_000 })
+      ],
+      payments: [
+        payment({ id: 'p1', saleId: 'on-credit', tender: 'credit', amount: 10_000 }),
+        payment({ id: 'p2', saleId: 'in-cash', tender: 'cash', amount: 50_000 })
+      ]
+    };
+    expect(customerDebts(snapshot, NOW)).toEqual({ total: 10_000, customers: 1, latePayments: 0 });
+  });
+
+  it('counts only unpaid credit older than 30 days as late', () => {
+    const soldAt = '2026-09-01T09:00:00+03:00';
+    const snapshot: ReportSnapshot = {
+      ...base,
+      sales: [
+        sale({ id: 'old-cash', customerId: 'asha', soldAt }),
+        sale({ id: 'old-repaid', customerId: 'asha', soldAt }),
+        sale({ id: 'old-unpaid', customerId: 'juma', soldAt })
+      ],
+      payments: [
+        payment({ id: 'p1', saleId: 'old-cash', tender: 'cash' }),
+        // Repaying a debt reverses the credit record and adds the real payment.
+        payment({ id: 'p2', saleId: 'old-repaid', tender: 'credit', isReversed: true }),
+        payment({ id: 'p3', saleId: 'old-repaid', tender: 'mpesa' }),
+        payment({ id: 'p4', saleId: 'old-unpaid', tender: 'credit', amount: 3000 })
+      ]
+    };
+    expect(customerDebts(snapshot, NOW)).toEqual({ total: 3000, customers: 1, latePayments: 1 });
+  });
+});

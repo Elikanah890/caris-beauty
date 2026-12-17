@@ -419,6 +419,9 @@ async function localAnswer(user: AuthUser, question: string, history: Array<{ ro
   if (/\b(unusual|anomal|suspicious|error|wrong|duplicate|fraud|alert|notification)\b/.test(q)) {
     return getAlertsForLocal(user);
   }
+  if (/\b(attention|needs attention|need attention|problem products|products to check|what should i check|check today|angalia|tatizo)\b/.test(q)) {
+    return getAlertsForLocal(user);
+  }
   if (/\b(daily report|business report|complete report|full report|ripoti|report ya)\b/.test(q)) {
     return answerDailyReport(user, combined);
   }

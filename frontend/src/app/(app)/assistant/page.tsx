@@ -293,7 +293,7 @@ function AssistantContent() {
                 </div>
               </div>
               <span className="rounded-full bg-[#e8f5e9] px-2.5 py-1 text-[10px] font-semibold text-[#2f8a43]">
-                {aiView?.usage.budgetExceeded ? 'Limit reached' : 'Active'}
+                {aiView?.usage.budgetExceeded ? 'Limit reached' : activeProvider && !activeProvider.configured ? 'Not connected' : 'Active'}
               </span>
             </div>
             <p className="mt-3 truncate text-xs font-medium text-[#6f6055]">

@@ -215,7 +215,10 @@ export async function getAiSettingsView() {
       kind: config.kind || (preset ? 'builtin' : 'custom'),
       protocol: (config.protocol as AiProtocol) || preset?.protocol || 'openai_compatible',
       baseUrl: config.base_url || preset?.baseUrl || '',
-      configured: Boolean(config.api_key_encrypted),
+      configured: Boolean(key),
+      // Saved, but encrypted by a server with a different secret. It has to be
+      // entered again here, so never show it as working.
+      keyUnreadable: Boolean(config.api_key_encrypted) && !key,
       keyHint: maskSecret(key),
       model: config.model || preset?.defaultModel || '',
       defaultModel: preset?.defaultModel || config.model || '',
@@ -227,7 +230,7 @@ export async function getAiSettingsView() {
   // ensure core builtins appear even if missing in db
   for (const p of PROVIDER_PRESETS.filter((x) => x.id !== 'custom')) {
     if (!providers.find((r) => r.provider === p.id)) {
-      providers.push({ provider: p.id, name: p.name, kind: 'builtin', protocol: p.protocol, baseUrl: p.baseUrl, configured: false, keyHint: null, model: p.defaultModel, defaultModel: p.defaultModel, suggestedModels: p.suggestedModels, enabled: false, priority: 999 });
+      providers.push({ provider: p.id, name: p.name, kind: 'builtin', protocol: p.protocol, baseUrl: p.baseUrl, configured: false, keyUnreadable: false, keyHint: null, model: p.defaultModel, defaultModel: p.defaultModel, suggestedModels: p.suggestedModels, enabled: false, priority: 999 });
     }
   }
   providers.sort((a,b) => (a.priority - b.priority) || a.name.localeCompare(b.name));
@@ -387,20 +390,24 @@ export async function testProviderConnection(userId: string, provider: AiProvide
   const config = await getProviderRow(provider);
   if (!config) return { ok: false as const, errorCode: 'NOT_CONFIGURED', message: 'Provider not found. Save it first.' };
   const apiKey = decryptSecret(config.api_key_encrypted);
-  if (!apiKey) return { ok: false as const, errorCode: 'NOT_CONFIGURED', message: 'Add an API key first.' };
+  if (!apiKey) {
+    return config.api_key_encrypted
+      ? { ok: false as const, errorCode: 'KEY_UNREADABLE', message: 'The saved key was encrypted by another server. Paste the API key again and save.' }
+      : { ok: false as const, errorCode: 'NOT_CONFIGURED', message: 'Add an API key first.' };
+  }
   const model = config.model || presetFor(config.provider)?.defaultModel || DEFAULT_MODELS[config.provider] || '';
   const started = Date.now();
   try {
     const result = await callProvider(config, model, apiKey, 'Reply with exactly: OK', [{ role: 'user', content: 'Connectivity test. Reply with OK.' }]);
     const cost = estimateCostUsd(config.provider, result.model, result.inputTokens, result.outputTokens);
     await recordAiUsage({ provider: config.provider, model: result.model, inputTokens: result.inputTokens, outputTokens: result.outputTokens, estimatedCostUsd: cost, success: true });
-    await db.transaction(async (trx) => { await writeAudit(trx, { userId, action: 'ai.provider_tested', entity: 'ai_provider', entityId: config.provider, details: { provider: config.provider, model: result.model, ok: true, latencyMs: Date.now() - started } }); });
+    await db.transaction(async (trx) => { await writeAudit(trx, { userId, action: 'ai.provider_tested', entity: 'ai_provider', entityId: null, details: { provider: config.provider, model: result.model, ok: true, latencyMs: Date.now() - started } }); });
     return { ok: true as const, provider: config.provider, model: result.model, latencyMs: Date.now() - started, message: result.text || 'Connection successful.' };
   } catch (err) {
     const code = err instanceof ProviderError ? err.code : 'PROVIDER_ERROR';
     const message = err instanceof Error ? err.message : 'Connection failed';
     await recordAiUsage({ provider: config.provider, model, inputTokens: 0, outputTokens: 0, estimatedCostUsd: 0, success: false, errorCode: code });
-    await db.transaction(async (trx) => { await writeAudit(trx, { userId, action: 'ai.provider_tested', entity: 'ai_provider', entityId: config.provider, details: { provider: config.provider, model, ok: false, errorCode: code, latencyMs: Date.now() - started } }); });
+    await db.transaction(async (trx) => { await writeAudit(trx, { userId, action: 'ai.provider_tested', entity: 'ai_provider', entityId: null, details: { provider: config.provider, model, ok: false, errorCode: code, latencyMs: Date.now() - started } }); });
     return { ok: false as const, provider: config.provider, model, latencyMs: Date.now() - started, errorCode: code, message };
   }
 }

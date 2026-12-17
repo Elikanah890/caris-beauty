@@ -276,6 +276,24 @@ async function answerLowStock(user: AuthUser): Promise<AssistantAnswer> {
   };
 }
 
+/** Products to act on: stock for anyone who can see it, plus price and expiry problems for the owner. */
+async function answerAttention(user: AuthUser): Promise<AssistantAnswer> {
+  const stock = await answerLowStock(user);
+  if (user.role !== 'owner') return { ...stock, intent: 'attention' };
+
+  const monitoring = await getMonitoringAlerts();
+  const problems = monitoring.alerts.filter(
+    (alert) => alert.entityType === 'product' && alert.type !== 'out_of_stock' && alert.type !== 'low_stock'
+  );
+  const lines = problems.slice(0, 10).map((alert) => `• ${alert.message}`);
+  return {
+    intent: 'attention',
+    answer: lines.length ? `${stock.answer}\n\nPrice and expiry problems:\n\n${lines.join('\n')}` : stock.answer,
+    suggestions: SUGGESTIONS,
+    data: { ...(stock.data as object | undefined), alerts: problems.slice(0, 10) }
+  };
+}
+
 async function answerProductCount(user: AuthUser): Promise<AssistantAnswer> {
   if (!canUse(user, 'stock.view')) {
     return {
@@ -419,9 +437,6 @@ async function localAnswer(user: AuthUser, question: string, history: Array<{ ro
   if (/\b(unusual|anomal|suspicious|error|wrong|duplicate|fraud|alert|notification)\b/.test(q)) {
     return getAlertsForLocal(user);
   }
-  if (/\b(attention|needs attention|need attention|problem products|products to check|what should i check|check today|angalia|tatizo)\b/.test(q)) {
-    return getAlertsForLocal(user);
-  }
   if (/\b(daily report|business report|complete report|full report|ripoti|report ya)\b/.test(q)) {
     return answerDailyReport(user, combined);
   }
@@ -441,6 +456,10 @@ async function localAnswer(user: AuthUser, question: string, history: Array<{ ro
   if (/\b(sale|sales|sell|selling|revenue|sold|turnover|mauzo)\b/.test(q)) return answerSales(combined);
   if (/\b(expense|expenses|gharama)\b/.test(q)) return answerSales(combined);
   if (/\b(promo|promotion|whatsapp|announcement|offer|advert)\b/.test(q)) return answerPromotion();
+  // Last, so "angalia mauzo" (check sales) still reaches the sales answer above.
+  if (/\b(attention|problem products|products to check|what should i check|check today|angalia|tatizo)\b/.test(q)) {
+    return answerAttention(user);
+  }
 
   return {
     intent: 'unknown',
@@ -576,6 +595,18 @@ export async function answerBusinessQuestion(
           model: null,
           fallback: true,
           conversationId: convId
+        };
+      } else if (local.intent === 'unknown' && !agent.ok && agent.reason === 'not_configured') {
+        // Say why, so a missing or unreadable key is not mistaken for a weak assistant.
+        result = {
+          ...result,
+          answer: cleanPlainText(
+            `${local.answer}\n\n${
+              user.role === 'owner'
+                ? 'AI is not connected on this server, so I can only answer these topics. Open AI Settings and paste your API key again.'
+                : 'AI is not connected, so I can only answer these topics. Ask the shop owner to check AI Settings.'
+            }`
+          )
         };
       }
     }

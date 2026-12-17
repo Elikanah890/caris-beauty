@@ -421,6 +421,8 @@ export interface AiProviderConfigView {
   protocol?: 'openai_compatible' | 'anthropic';
   baseUrl?: string | null;
   configured: boolean;
+  /** Saved by another server and not readable here: the key must be entered again. */
+  keyUnreadable?: boolean;
   keyHint: string | null;
   model: string;
   defaultModel: string;

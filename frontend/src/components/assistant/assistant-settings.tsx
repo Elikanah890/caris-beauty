@@ -21,6 +21,7 @@ interface ProviderDraft {
   enabled: boolean;
   clearKey: boolean;
   configured?: boolean;
+  keyUnreadable?: boolean;
   keyHint?: string | null;
   suggestedModels?: string[];
 }
@@ -90,6 +91,7 @@ export function AssistantSettings({ view, loading, onUpdated, style='balanced', 
         enabled: p.enabled,
         clearKey: false,
         configured: p.configured,
+        keyUnreadable: p.keyUnreadable,
         keyHint: p.keyHint,
         suggestedModels: p.suggestedModels ?? []
       };
@@ -245,12 +247,12 @@ export function AssistantSettings({ view, loading, onUpdated, style='balanced', 
                     </div>
                   </div>
                   <div className="flex items-center gap-1.5">
-                    {draft.clearKey ? <Badge variant="warning">Remove key on save</Badge> : <Badge variant={configured ? 'success' : 'default'}>{configured ? 'Saved' : 'No key'}</Badge>}
+                    {draft.clearKey ? <Badge variant="warning">Remove key on save</Badge> : <Badge variant={configured ? 'success' : draft.keyUnreadable ? 'warning' : 'default'}>{configured ? 'Saved' : draft.keyUnreadable ? 'Enter key again' : 'No key'}</Badge>}
                     <button type="button" onClick={()=>setDraft(draft.provider,{enabled:!draft.enabled})} className={`rounded-full px-2 py-0.5 text-[10px] font-semibold ${draft.enabled ? 'bg-[#e8f5e9] text-[#2f8a43]' : 'bg-[#f1ebe4] text-[#8a7463]'}`}>{draft.enabled ? 'ON' : 'OFF'}</button>
                   </div>
                 </div>
                 <div className="mt-2 space-y-2">
-                  <input type="password" autoComplete="off" value={draft.apiKey} onChange={(e)=>{ const v=e.target.value; setDraft(draft.provider,{apiKey:v, clearKey: v ? false : draft.clearKey}); }} placeholder={configured ? `Saved key ${draft.keyHint ?? ''} — paste new key to replace` : 'Paste API key'} className="h-9 w-full rounded-xl border border-[#eadfce] bg-[#fffdfa] px-2.5 text-[11px] text-[#2f2520] outline-none focus:border-[#f59e0b]" />
+                  <input type="password" autoComplete="off" value={draft.apiKey} onChange={(e)=>{ const v=e.target.value; setDraft(draft.provider,{apiKey:v, clearKey: v ? false : draft.clearKey}); }} placeholder={configured ? `Saved key ${draft.keyHint ?? ''} — paste new key to replace` : draft.keyUnreadable ? 'This server cannot read the saved key — paste it again' : 'Paste API key'} className="h-9 w-full rounded-xl border border-[#eadfce] bg-[#fffdfa] px-2.5 text-[11px] text-[#2f2520] outline-none focus:border-[#f59e0b]" />
                   <div className="grid gap-2 sm:grid-cols-2">
                     <Input value={draft.model} onChange={(e)=>{ setDraft(draft.provider,{model:e.target.value}); if (draft.provider===defaultProvider) setDefaultModel(e.target.value); }} placeholder="Model id (e.g. gpt-4o-mini)" className="h-9 rounded-xl border-[#eadfce] bg-white text-xs" />
                     <Input value={draft.baseUrl} onChange={(e)=>setDraft(draft.provider,{baseUrl:e.target.value})} placeholder="Base URL (https://...)" className="h-9 rounded-xl border-[#eadfce] bg-white text-xs" />
